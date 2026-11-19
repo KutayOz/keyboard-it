@@ -126,8 +126,7 @@ Invariants that span several files — preserve them when changing behavior:
 
 ## Conventions
 
-- Code, comments and docs are English; user-facing UI strings are Turkish (`Cihazlarım…`,
-  `Ekranı Aç`, `Erişimi kaldır`) — keep them Turkish. `docs/android.md` is Turkish.
+- User-facing UI strings are Turkish (`Cihazlarım…`, `Ekranı Aç`, `Erişimi kaldır`); keep them Turkish.
 - Comments explain *why*, often citing the concrete bug that motivated the code; match that.
 - `docs/*.md` track what is verified automatically vs on physical devices. Keep those
   statements honest when a change affects them; never mark something physically validated.
