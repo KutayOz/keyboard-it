@@ -30,7 +30,7 @@ jobs:
 
   # macOS: release build -> keyboard-it.app -> .dmg (native package.sh).
   macos:
-    runs-on: macos-14 # Apple Silicon (arm64)
+    runs-on: macos-15 # Apple Silicon (arm64); macos-14 was retired in late 2026
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
