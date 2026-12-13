@@ -1,8 +1,10 @@
-//! Native Media Foundation H.264. Async hardware transforms are driven by their
-//! event queue; software is a fallback, with bounded, low-latency output draining.
+//! TOC: Runtime (COM/MF lifetime) · Encoder (Media Foundation H.264: hardware with GPU
+//! surfaces, hardware with CPU input, software fallback) · async event draining and
+//! stream-change renegotiation · teardown that releases hardware transforms ·
+//! nv12_into (CPU BGRA -> NV12 for the fallback paths) · tests.
 use protocol::stream::StreamSettings;
 use std::{mem::ManuallyDrop, time::Instant};
-use windows::Win32::Graphics::Direct3D11::*;
+use windows::Win32::{Foundation::E_UNEXPECTED, Graphics::Direct3D11::*};
 use windows::Win32::System::Variant::{VARIANT, VT_BOOL, VT_UI4};
 use windows::{
     core::{Interface, Result},
@@ -16,14 +18,16 @@ pub struct Runtime;
 impl Drop for Runtime {
     fn drop(&mut self) {
         unsafe {
-            let _ = MFShutdown();
             CoUninitialize();
         }
     }
 }
 pub struct Encoder {
     transform: IMFTransform,
+    activate: IMFActivate,
     events: Option<IMFMediaEventGenerator>,
+    output: Option<IMFSample>,
+    pub name: String,
     clock: Instant,
     pub fps: u32,
     pub bitrate_kbps: u32,
@@ -40,12 +44,20 @@ struct Gpu {
     _manager: IMFDXGIDeviceManager,
 }
 impl Encoder {
+    /// COM is per session thread. Media Foundation stays started for the process:
+    /// MFShutdown at every session end made the next session pay ~1 s of cold
+    /// encoder enumeration before its first frame.
     pub fn initialize() -> Result<Runtime> {
+        static STARTED: std::sync::Mutex<bool> = std::sync::Mutex::new(false);
         unsafe {
             CoInitializeEx(None, COINIT_MULTITHREADED).ok()?;
-            if let Err(e) = MFStartup(MF_VERSION, MFSTARTUP_FULL) {
-                CoUninitialize();
-                return Err(e);
+            let mut started = STARTED.lock().unwrap();
+            if !*started {
+                if let Err(e) = MFStartup(MF_VERSION, MFSTARTUP_FULL) {
+                    CoUninitialize();
+                    return Err(e);
+                }
+                *started = true;
             }
         }
         Ok(Runtime)
@@ -174,7 +186,12 @@ impl Encoder {
                         let _ = codec.SetValue(&CODECAPI_AVLowLatencyMode, &boolean(true));
                         let _ = codec.SetValue(&CODECAPI_AVEncCommonRealTime, &boolean(true));
                         let _ = codec.SetValue(&CODECAPI_AVEncMPVDefaultBPictureCount, &integer(0));
-                        let _ = codec.SetValue(&CODECAPI_AVEncMPVGOPSize, &integer(settings.fps));
+                        // Keyframes are requested on (re)start and resync. A periodic
+                        // IDR every second was a bandwidth spike TCP never needed.
+                        let _ = codec.SetValue(
+                            &CODECAPI_AVEncMPVGOPSize,
+                            &integer(settings.fps.saturating_mul(30)),
+                        );
                         let _ = codec.SetValue(&CODECAPI_AVEncCommonRateControlMode, &integer(0)); // CBR
                         let _ = codec.SetValue(
                             &CODECAPI_AVEncCommonMeanBitRate,
@@ -216,7 +233,10 @@ impl Encoder {
                     let events = if asynchronous { Some(t.cast()?) } else { None };
                     Ok(Self {
                         transform: t,
+                        activate: activate.clone(),
                         events,
+                        output: None,
+                        name: friendly_name(&activate),
                         clock: Instant::now(),
                         fps: settings.fps,
                         bitrate_kbps: settings.bitrate(w, h),
@@ -248,13 +268,20 @@ impl Encoder {
     }
     pub fn encode(&mut self, bgra: &[u8], sw: u32, sh: u32) -> Result<Vec<Vec<u8>>> {
         unsafe {
-            let data = nv12(bgra, sw, sh, self.width, self.height);
-            let buffer = MFCreateMemoryBuffer(data.len() as u32)?;
+            let len = (self.width * self.height * 3 / 2) as usize;
+            let buffer = MFCreateMemoryBuffer(len as u32)?;
             let mut p = std::ptr::null_mut();
             buffer.Lock(&mut p, None, None)?;
-            std::ptr::copy_nonoverlapping(data.as_ptr(), p, data.len());
+            nv12_into(
+                std::slice::from_raw_parts_mut(p, len),
+                bgra,
+                sw,
+                sh,
+                self.width,
+                self.height,
+            );
             buffer.Unlock()?;
-            buffer.SetCurrentLength(data.len() as u32)?;
+            buffer.SetCurrentLength(len as u32)?;
             let sample = MFCreateSample()?;
             sample.AddBuffer(&buffer)?;
             self.submit(&sample)
@@ -266,7 +293,7 @@ impl Encoder {
     pub fn encode_gpu(&mut self, frame: &super::gpu::Frame<'_>) -> Result<Vec<Vec<u8>>> {
         // Drain completion events even when no surface is available. Allocation
         // pressure discards a capture, never an encoded reference frame.
-        let mut output = self.poll_available()?;
+        let mut output = self.poll()?;
         if self.events.is_some() && self.input_credit == 0 {
             self.skipped = self.skipped.saturating_add(1);
             return Ok(output);
@@ -286,7 +313,9 @@ impl Encoder {
         output.extend(unsafe { self.submit(&sample)? });
         Ok(output)
     }
-    fn poll_available(&mut self) -> Result<Vec<Vec<u8>>> {
+    /// Collects finished outputs without submitting a picture; async encoders
+    /// complete a frame after the call that submitted it returned.
+    pub fn poll(&mut self) -> Result<Vec<Vec<u8>>> {
         let mut output = vec![];
         if self.events.is_some() {
             for _ in 0..64 {
@@ -298,7 +327,7 @@ impl Encoder {
         Ok(output)
     }
     unsafe fn submit(&mut self, sample: &IMFSample) -> Result<Vec<Vec<u8>>> {
-        let mut output = self.poll_available()?;
+        let mut output = self.poll()?;
         if self.events.is_some() && self.input_credit == 0 {
             self.skipped = self.skipped.saturating_add(1);
             return Ok(output);
@@ -321,7 +350,7 @@ impl Encoder {
         }
         if self.events.is_some() {
             self.input_credit -= 1;
-            output.extend(self.poll_available()?);
+            output.extend(self.poll()?);
         } else {
             for _ in 0..16 {
                 if let Some(bytes) = self.drain()? {
@@ -360,16 +389,42 @@ impl Encoder {
         }
     }
 
-    unsafe fn drain(&self) -> Result<Option<Vec<u8>>> {
+    /// Hardware H.264 MFTs renegotiate their output type (to publish SPS/PPS)
+    /// on the first ProcessOutput. Treating that as a failure discarded every
+    /// GPU encoder and left each session on the CPU fallback.
+    unsafe fn drain(&mut self) -> Result<Option<Vec<u8>>> {
+        let mut renegotiated = false;
+        for _ in 0..4 {
+            match self.process_output() {
+                Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
+                    let t = self.transform.GetOutputAvailableType(0, 0)?;
+                    self.transform.SetOutputType(0, &t, 0)?;
+                    self.output = None;
+                    renegotiated = true;
+                }
+                Err(e) if renegotiated && self.events.is_some() && e.code() == E_UNEXPECTED => {
+                    return Ok(None)
+                }
+                other => return other,
+            }
+        }
+        Ok(None)
+    }
+    unsafe fn process_output(&mut self) -> Result<Option<Vec<u8>>> {
         let info = self.transform.GetOutputStreamInfo(0)?;
         let provided = info.dwFlags & MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32 != 0;
         let sample = if provided {
             None
         } else {
-            let s = MFCreateSample()?;
-            s.AddBuffer(&MFCreateMemoryBuffer(
-                info.cbSize.max(self.width * self.height * 4),
-            )?)?;
+            if self.output.is_none() {
+                let s = MFCreateSample()?;
+                s.AddBuffer(&MFCreateMemoryBuffer(
+                    info.cbSize.max(self.width * self.height * 3 / 2),
+                )?)?;
+                self.output = Some(s);
+            }
+            let s = self.output.clone().unwrap();
+            s.DeleteAllItems()?;
             Some(s)
         };
         let mut out = [MFT_OUTPUT_DATA_BUFFER {
@@ -419,6 +474,9 @@ impl Encoder {
     }
 }
 impl Drop for Encoder {
+    /// An async MFT's event queue keeps a reference cycle. Without Shutdown and
+    /// ShutdownObject every dropped hardware encoder kept its worker threads and
+    /// ~90 MB of surfaces alive for the life of the process.
     fn drop(&mut self) {
         unsafe {
             let _ = self
@@ -427,8 +485,34 @@ impl Drop for Encoder {
             let _ = self
                 .transform
                 .ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING, 0);
+            if self.gpu.is_some() {
+                let _ = self
+                    .transform
+                    .ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, 0);
+            }
+            if let Ok(shutdown) = self.transform.cast::<IMFShutdown>() {
+                let _ = shutdown.Shutdown();
+            }
+            let _ = self.activate.ShutdownObject();
+            if let Some(gpu) = &self.gpu {
+                let _ = gpu.allocator.UninitializeSampleAllocator();
+            }
         }
     }
+}
+unsafe fn friendly_name(activate: &IMFActivate) -> String {
+    let mut name = windows::core::PWSTR::null();
+    let mut len = 0;
+    if activate
+        .GetAllocatedString(&MFT_FRIENDLY_NAME_Attribute, &mut name, &mut len)
+        .is_err()
+        || name.is_null()
+    {
+        return String::new();
+    }
+    let text = name.to_string().unwrap_or_default();
+    CoTaskMemFree(Some(name.0 as *const _));
+    text
 }
 unsafe fn media_type(
     w: u32,
@@ -448,41 +532,36 @@ unsafe fn media_type(
     t.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
     Ok(t)
 }
-fn nv12(src: &[u8], sw: u32, sh: u32, w: u32, h: u32) -> Vec<u8> {
-    let mut out = vec![0; (w * h * 3 / 2) as usize];
-    let rgb = |x: u32, y: u32| {
-        let p = ((y * sh / h * sw + x * sw / w) * 4) as usize;
-        (src[p + 2] as i32, src[p + 1] as i32, src[p] as i32)
-    };
-    for y in 0..h {
-        for x in 0..w {
-            let (r, g, b) = rgb(x, y);
-            out[(y * w + x) as usize] =
-                (((66 * r + 129 * g + 25 * b + 128) >> 8) + 16).clamp(0, 255) as u8;
+/// BT.601 limited range, 2x2 averaged chroma, nearest-neighbour scaling. Column
+/// offsets are computed once per call instead of two divisions per sample.
+fn nv12_into(out: &mut [u8], src: &[u8], sw: u32, sh: u32, w: u32, h: u32) {
+    let (sw, sh, w, h) = (sw as usize, sh as usize, w as usize, h as usize);
+    let columns: Vec<usize> = (0..w).map(|x| x * sw / w * 4).collect();
+    let row = |y: usize| y * sh / h * sw * 4;
+    let (luma, chroma) = out.split_at_mut(w * h);
+    for (y, line) in luma.chunks_exact_mut(w).enumerate() {
+        let base = row(y);
+        for (o, &c) in line.iter_mut().zip(&columns) {
+            let p = base + c;
+            let (b, g, r) = (src[p] as i32, src[p + 1] as i32, src[p + 2] as i32);
+            *o = (((66 * r + 129 * g + 25 * b + 128) >> 8) + 16).clamp(0, 255) as u8;
         }
     }
-    for y in (0..h).step_by(2) {
-        for x in (0..w).step_by(2) {
-            let mut r = 0;
-            let mut g = 0;
-            let mut b = 0;
-            for dy in 0..2 {
-                for dx in 0..2 {
-                    let (rr, gg, bb) = rgb(x + dx, y + dy);
-                    r += rr;
-                    g += gg;
-                    b += bb;
-                }
+    for (cy, line) in chroma.chunks_exact_mut(w).take(h / 2).enumerate() {
+        let (r0, r1) = (row(cy * 2), row((cy * 2 + 1).min(h - 1)));
+        for (cx, uv) in line.chunks_exact_mut(2).enumerate() {
+            let (c0, c1) = (columns[cx * 2], columns[(cx * 2 + 1).min(w - 1)]);
+            let (mut r, mut g, mut b) = (0, 0, 0);
+            for p in [r0 + c0, r0 + c1, r1 + c0, r1 + c1] {
+                b += src[p] as i32;
+                g += src[p + 1] as i32;
+                r += src[p + 2] as i32;
             }
-            r /= 4;
-            g /= 4;
-            b /= 4;
-            let p = (w * h + y / 2 * w + x) as usize;
-            out[p] = (((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128).clamp(0, 255) as u8;
-            out[p + 1] = (((112 * r - 94 * g - 18 * b + 128) >> 8) + 128).clamp(0, 255) as u8;
+            let (r, g, b) = (r / 4, g / 4, b / 4);
+            uv[0] = (((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128).clamp(0, 255) as u8;
+            uv[1] = (((112 * r - 94 * g - 18 * b + 128) >> 8) + 128).clamp(0, 255) as u8;
         }
     }
-    out
 }
 
 fn boolean(value: bool) -> VARIANT {
@@ -505,12 +584,113 @@ fn integer(value: u32) -> VARIANT {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// Regression for the 0.7.0 receiver: Quick Sync answered its first output
+    /// with MF_E_TRANSFORM_STREAM_CHANGE, every GPU pipeline was discarded, and
+    /// each discarded async transform kept ~90 MB and two threads forever.
+    #[test]
+    #[ignore = "needs an interactive Windows desktop and a hardware H.264 encoder"]
+    fn hardware_encoder_streams_and_releases_its_resources() {
+        let _desktop = super::super::probe::exclusive();
+        let _runtime = Encoder::initialize().unwrap();
+        let cycle = || {
+            let mut capture = super::super::capture::Capture::new().unwrap();
+            let device = capture.device.clone();
+            let mut encoder = Encoder::new(
+                capture.display.width,
+                capture.display.height,
+                StreamSettings::default(),
+                Some(&device),
+                true,
+            )
+            .unwrap();
+            assert!(encoder.hardware, "no hardware H.264 encoder on this machine");
+            encoder.force_keyframe();
+            let mut frames = vec![];
+            for _ in 0..60 {
+                let _ = capture.poll();
+                if let Some(frame) = capture.gpu_frame() {
+                    frames.extend(encoder.encode_gpu(&frame).unwrap());
+                }
+                std::thread::sleep(std::time::Duration::from_millis(16));
+            }
+            assert!(frames.len() > 30, "{}: {} frames", encoder.name, frames.len());
+            assert!(protocol::desktop::h264_keyframe(&frames[0]));
+        };
+        cycle();
+        let (threads, private) = super::super::probe::usage();
+        for _ in 0..5 {
+            cycle();
+        }
+        let (threads_after, private_after) = super::super::probe::usage();
+        assert!(threads_after <= threads + 1, "threads {threads} -> {threads_after}");
+        assert!(private_after < private + 96, "private MiB {private} -> {private_after}");
+    }
+    fn nv12(src: &[u8], sw: u32, sh: u32, w: u32, h: u32) -> Vec<u8> {
+        let mut out = vec![0; (w * h * 3 / 2) as usize];
+        nv12_into(&mut out, src, sw, sh, w, h);
+        out
+    }
+    /// The original per-sample implementation, kept as the oracle.
+    fn nv12_reference(src: &[u8], sw: u32, sh: u32, w: u32, h: u32) -> Vec<u8> {
+        let mut out = vec![0; (w * h * 3 / 2) as usize];
+        let rgb = |x: u32, y: u32| {
+            let p = ((y * sh / h * sw + x * sw / w) * 4) as usize;
+            (src[p + 2] as i32, src[p + 1] as i32, src[p] as i32)
+        };
+        for y in 0..h {
+            for x in 0..w {
+                let (r, g, b) = rgb(x, y);
+                out[(y * w + x) as usize] =
+                    (((66 * r + 129 * g + 25 * b + 128) >> 8) + 16).clamp(0, 255) as u8;
+            }
+        }
+        for y in (0..h).step_by(2) {
+            for x in (0..w).step_by(2) {
+                let mut r = 0;
+                let mut g = 0;
+                let mut b = 0;
+                for dy in 0..2 {
+                    for dx in 0..2 {
+                        let (rr, gg, bb) = rgb(x + dx, y + dy);
+                        r += rr;
+                        g += gg;
+                        b += bb;
+                    }
+                }
+                r /= 4;
+                g /= 4;
+                b /= 4;
+                let p = (w * h + y / 2 * w + x) as usize;
+                out[p] = (((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128).clamp(0, 255) as u8;
+                out[p + 1] = (((112 * r - 94 * g - 18 * b + 128) >> 8) + 128).clamp(0, 255) as u8;
+            }
+        }
+        out
+    }
     #[test]
     fn nv12_black_and_white_have_video_range_luma_and_neutral_chroma() {
         let black = nv12(&[0, 0, 0, 255].repeat(4), 2, 2, 2, 2);
         assert_eq!(black, vec![16, 16, 16, 16, 128, 128]);
         let white = nv12(&[255, 255, 255, 255].repeat(4), 2, 2, 2, 2);
         assert_eq!(white, vec![235, 235, 235, 235, 128, 128]);
+    }
+    #[test]
+    fn fast_nv12_matches_the_reference_with_and_without_scaling() {
+        let mut seed = 0x2545_f491_u32;
+        let mut noise = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed as u8
+        };
+        for (sw, sh, w, h) in [(64, 36, 64, 36), (64, 36, 48, 26), (30, 20, 64, 40), (2, 2, 2, 2)] {
+            let src: Vec<u8> = (0..sw * sh * 4).map(|_| noise()).collect();
+            assert_eq!(
+                nv12(&src, sw, sh, w, h),
+                nv12_reference(&src, sw, sh, w, h),
+                "{sw}x{sh} -> {w}x{h}"
+            );
+        }
     }
     #[test]
     fn native_software_encoder_emits_decodable_h264_access_units() {

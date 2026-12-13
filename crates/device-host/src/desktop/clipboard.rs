@@ -1,4 +1,5 @@
-//! Unicode text only. Clipboard ownership is a hidden native window, not NULL.
+//! TOC: Clipboard (hidden message window that owns clipboard access) · sequence/has_text
+//! (change detection without opening the clipboard) · read/write Unicode text.
 //! OpenClipboard(NULL) cannot safely be followed by Empty/SetClipboardData.
 use windows::core::w;
 use windows::Win32::{
@@ -37,6 +38,14 @@ impl Clipboard {
                 DispatchMessageW(&msg);
             }
         }
+    }
+    /// Polling read() opened the clipboard 60 times a second, which can make
+    /// other applications' clipboard operations fail while they race for it.
+    pub fn sequence(&self) -> u32 {
+        unsafe { GetClipboardSequenceNumber() }
+    }
+    pub fn has_text(&self) -> bool {
+        unsafe { IsClipboardFormatAvailable(13).is_ok() }
     }
     pub fn read(&self) -> Option<String> {
         unsafe {

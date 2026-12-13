@@ -1,9 +1,11 @@
-//! DXGI captures the current interactive primary output. No RDP session or driver.
+//! TOC: Capture (DXGI duplication of the primary output) · poll (visual change
+//! detection) · gpu_frame/pixels (retained picture for encoding and keepalives) ·
+//! reopen (recover after access loss on the same device) · cursor compositing.
 use protocol::desktop::Display;
 use windows::{
     core::{Interface, Result},
     Win32::{
-        Foundation::HMODULE,
+        Foundation::{E_ACCESSDENIED, HMODULE},
         Graphics::{
             Direct3D::D3D_DRIVER_TYPE_UNKNOWN,
             Direct3D11::*,
@@ -15,10 +17,13 @@ use windows::{
 pub struct Capture {
     pub device: ID3D11Device,
     pub context: ID3D11DeviceContext,
-    duplication: IDXGIOutputDuplication,
+    output: IDXGIOutput1,
+    duplication: Option<IDXGIOutputDuplication>,
     staging: Option<ID3D11Texture2D>,
     surface: Option<ID3D11Texture2D>,
     last: Vec<u8>,
+    composed: Vec<u8>,
+    stale: bool,
     rotation: DXGI_MODE_ROTATION,
     pointer: Vec<u8>,
     shape: DXGI_OUTDUPL_POINTER_SHAPE_INFO,
@@ -84,17 +89,21 @@ impl Capture {
             let _ = context
                 .cast::<ID3D11Multithread>()?
                 .SetMultithreadProtected(true);
-            let duplication = output.cast::<IDXGIOutput1>()?.DuplicateOutput(&device)?;
+            let output = output.cast::<IDXGIOutput1>()?;
+            let duplication = output.DuplicateOutput(&device)?;
             let r = desc.DesktopCoordinates;
             let width = (r.right - r.left) as u32;
             let height = (r.bottom - r.top) as u32;
             Ok(Self {
                 device,
                 context,
-                duplication,
+                output,
+                duplication: Some(duplication),
                 staging: None,
                 surface: None,
                 last: vec![],
+                composed: vec![],
+                stale: false,
                 rotation: desc.Rotation,
                 pointer: vec![],
                 shape: Default::default(),
@@ -112,41 +121,55 @@ impl Capture {
             })
         }
     }
-    /// Keep an owned GPU copy before releasing the DXGI frame. The encoder must
-    /// never retain the desktop-duplication resource after ReleaseFrame.
+    /// True when the picture or the pointer changed. An owned GPU copy is kept
+    /// before ReleaseFrame, so the last picture stays encodable for keepalives
+    /// even while duplication is lost (UAC, lock screen, full-screen switches).
+    pub fn poll(&mut self) -> Result<bool> {
+        let result = self.acquire();
+        if result.is_err() {
+            self.duplication = None;
+        }
+        result
+    }
     fn acquire(&mut self) -> Result<bool> {
+        let Some(duplication) = self.duplication.clone() else {
+            return Err(windows::core::Error::new(
+                DXGI_ERROR_ACCESS_LOST,
+                "Desktop duplication lost",
+            ));
+        };
         unsafe {
             let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
             let mut resource = None;
-            match self
-                .duplication
-                .AcquireNextFrame(0, &mut info, &mut resource)
-            {
+            match duplication.AcquireNextFrame(0, &mut info, &mut resource) {
                 Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => return Ok(false),
                 Err(e) => return Err(e),
                 Ok(()) => {}
             }
             let result = (|| -> Result<bool> {
+                let mut changed = false;
                 if info.LastMouseUpdateTime != 0 {
                     self.pointer_x = info.PointerPosition.Position.x;
                     self.pointer_y = info.PointerPosition.Position.y;
                     self.pointer_visible = info.PointerPosition.Visible.as_bool();
+                    changed = true;
                 }
                 if info.PointerShapeBufferSize > 0 && info.PointerShapeBufferSize <= 4 * 1024 * 1024
                 {
                     self.pointer.resize(info.PointerShapeBufferSize as usize, 0);
                     let mut size = 0;
-                    self.duplication.GetFramePointerShape(
+                    duplication.GetFramePointerShape(
                         info.PointerShapeBufferSize,
                         self.pointer.as_mut_ptr().cast(),
                         &mut size,
                         &mut self.shape,
                     )?;
                     self.pointer.truncate(size as usize);
+                    changed = true;
                 }
                 // Mouse-only updates do not require another desktop texture copy.
                 if info.LastPresentTime == 0 && self.surface.is_some() {
-                    return Ok(false);
+                    return Ok(changed);
                 }
                 let texture: ID3D11Texture2D = resource
                     .as_ref()
@@ -169,17 +192,57 @@ impl Capture {
                 }
                 self.context
                     .CopyResource(self.surface.as_ref().unwrap(), &texture);
+                self.stale = true;
                 Ok(true)
             })();
-            let released = self.duplication.ReleaseFrame();
+            let released = duplication.ReleaseFrame();
             let changed = result?;
             released?;
             Ok(changed)
         }
     }
-    pub fn gpu_frame(&mut self) -> Result<Option<super::gpu::Frame<'_>>> {
-        self.acquire()?;
-        Ok(self.surface.as_ref().map(|texture| super::gpu::Frame {
+    /// Ok(false) while the desktop is still unavailable (secure desktop, lock
+    /// screen). Err when only a full rebuild can help: new geometry or a lost device.
+    pub fn reopen(&mut self) -> Result<bool> {
+        unsafe {
+            self.duplication = None;
+            self.device.GetDeviceRemovedReason()?;
+            let desc = self.output.GetDesc()?;
+            let r = desc.DesktopCoordinates;
+            if !desc.AttachedToDesktop.as_bool()
+                || r.left != self.display.left
+                || r.top != self.display.top
+                || (r.right - r.left) as u32 != self.display.source_width
+                || (r.bottom - r.top) as u32 != self.display.source_height
+                || desc.Rotation != self.rotation
+            {
+                return Err(windows::core::Error::new(
+                    DXGI_ERROR_ACCESS_LOST,
+                    "Display geometry changed",
+                ));
+            }
+            match self.output.DuplicateOutput(&self.device) {
+                Ok(d) => {
+                    self.duplication = Some(d);
+                    Ok(true)
+                }
+                Err(e)
+                    if [
+                        E_ACCESSDENIED,
+                        DXGI_ERROR_NOT_CURRENTLY_AVAILABLE,
+                        DXGI_ERROR_SESSION_DISCONNECTED,
+                        DXGI_ERROR_UNSUPPORTED,
+                    ]
+                    .contains(&e.code()) =>
+                {
+                    Ok(false)
+                }
+                Err(e) => Err(e),
+            }
+        }
+    }
+    pub fn gpu_frame(&self) -> Option<super::gpu::Frame<'_>> {
+        self.surface.as_ref().map(|texture| super::gpu::Frame {
             texture,
             rotation: self.rotation,
             width: self.display.width,
@@ -189,17 +252,26 @@ impl Capture {
             pointer_x: self.pointer_x,
             pointer_y: self.pointer_y,
             pointer_visible: self.pointer_visible,
-        }))
+        })
     }
-    /// Compatibility fallback: oriented BGRA with the cursor composited.
-    pub fn frame(&mut self) -> Result<Option<Vec<u8>>> {
-        let changed = self.acquire()?;
-        if !changed && !self.last.is_empty() {
-            return Ok(Some(self.with_cursor()));
+    /// Compatibility fallback: oriented BGRA with the cursor composited. Reads the
+    /// GPU copy back only when the desktop changed; buffers are reused.
+    pub fn pixels(&mut self) -> Result<Option<&[u8]>> {
+        if self.stale || self.last.is_empty() {
+            let Some(texture) = self.surface.clone() else {
+                return Ok(None);
+            };
+            self.read_back(&texture)?;
+            self.stale = false;
         }
-        let Some(texture) = &self.surface else {
-            return Ok(None);
-        };
+        let mut composed = std::mem::take(&mut self.composed);
+        composed.clear();
+        composed.extend_from_slice(&self.last);
+        self.composite_cursor(&mut composed);
+        self.composed = composed;
+        Ok(Some(&self.composed))
+    }
+    fn read_back(&mut self, texture: &ID3D11Texture2D) -> Result<()> {
         unsafe {
             let mut desc = D3D11_TEXTURE2D_DESC::default();
             texture.GetDesc(&mut desc);
@@ -248,13 +320,12 @@ impl Capture {
                 }
             }
             self.context.Unmap(staging, 0);
-            Ok(Some(self.with_cursor()))
+            Ok(())
         }
     }
-    fn with_cursor(&self) -> Vec<u8> {
-        let mut pixels = self.last.clone();
+    fn composite_cursor(&self, pixels: &mut [u8]) {
         if !self.pointer_visible || self.pointer.is_empty() {
-            return pixels;
+            return;
         }
         let sw = self.shape.Width as usize;
         let sh = if self.shape.Type == DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MONOCHROME.0 as u32 {
@@ -309,6 +380,5 @@ impl Capture {
                 }
             }
         }
-        pixels
     }
 }

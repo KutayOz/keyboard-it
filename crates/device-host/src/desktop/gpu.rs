@@ -1,6 +1,8 @@
-//! D3D11 desktop -> compute cursor/rotation/scale -> video processor NV12.
+//! TOC: Frame (borrowed desktop picture) · Converter (video processor RGB -> NV12
+//! into encoder samples, cached output views) · Compositor (compute shader for
+//! cursor/rotation/scale, cached source view) · shader compiled once per process.
 //! Only the compressed bitstream crosses system memory on this path.
-use std::mem::ManuallyDrop;
+use std::{mem::ManuallyDrop, sync::OnceLock};
 use windows::{
     core::{s, Interface, Result},
     Win32::{
@@ -32,6 +34,7 @@ pub struct Converter {
     enumerator: ID3D11VideoProcessorEnumerator,
     processor: ID3D11VideoProcessor,
     input: ID3D11VideoProcessorInputView,
+    outputs: Vec<(ID3D11Texture2D, u32, ID3D11VideoProcessorOutputView)>,
 }
 struct Compositor {
     device: ID3D11Device,
@@ -43,6 +46,7 @@ struct Compositor {
     sampler: ID3D11SamplerState,
     rgb: ID3D11UnorderedAccessView,
     texture: ID3D11Texture2D,
+    source: Option<(ID3D11Texture2D, ID3D11ShaderResourceView)>,
     width: u32,
     height: u32,
 }
@@ -108,6 +112,7 @@ impl Converter {
                 enumerator,
                 processor,
                 input: input.unwrap(),
+                outputs: vec![],
             })
         }
     }
@@ -119,6 +124,38 @@ impl Converter {
             buffer.GetResource(&ID3D11Texture2D::IID, &mut resource as *mut _ as *mut _)?;
             let texture: ID3D11Texture2D = resource.unwrap();
             let sub = buffer.GetSubresourceIndex()?;
+            let output = self.output_view(&texture, sub)?;
+            let mut stream = D3D11_VIDEO_PROCESSOR_STREAM {
+                Enable: true.into(),
+                pInputSurface: ManuallyDrop::new(Some(self.input.clone())),
+                ..Default::default()
+            };
+            let result = self.video_context.VideoProcessorBlt(
+                &self.processor,
+                &output,
+                0,
+                std::slice::from_ref(&stream),
+            );
+            ManuallyDrop::drop(&mut stream.pInputSurface);
+            self.compositor.context.Flush();
+            result
+        }
+    }
+    /// The encoder's sample pool recycles a handful of textures; a view per
+    /// texture is created once instead of once per frame.
+    fn output_view(
+        &mut self,
+        texture: &ID3D11Texture2D,
+        sub: u32,
+    ) -> Result<ID3D11VideoProcessorOutputView> {
+        if let Some((_, _, view)) = self
+            .outputs
+            .iter()
+            .find(|(t, s, _)| t == texture && *s == sub)
+        {
+            return Ok(view.clone());
+        }
+        unsafe {
             let mut desc = D3D11_TEXTURE2D_DESC::default();
             texture.GetDesc(&mut desc);
             let output_desc = if desc.ArraySize > 1 {
@@ -142,25 +179,17 @@ impl Converter {
             };
             let mut output = None;
             self.video.CreateVideoProcessorOutputView(
-                &texture,
+                texture,
                 &self.enumerator,
                 &output_desc,
                 Some(&mut output),
             )?;
-            let mut stream = D3D11_VIDEO_PROCESSOR_STREAM {
-                Enable: true.into(),
-                pInputSurface: ManuallyDrop::new(Some(self.input.clone())),
-                ..Default::default()
-            };
-            let result = self.video_context.VideoProcessorBlt(
-                &self.processor,
-                output.as_ref().unwrap(),
-                0,
-                std::slice::from_ref(&stream),
-            );
-            ManuallyDrop::drop(&mut stream.pInputSurface);
-            self.compositor.context.Flush();
-            result
+            let output = output.unwrap();
+            if self.outputs.len() >= 16 {
+                self.outputs.clear();
+            }
+            self.outputs.push((texture.clone(), sub, output.clone()));
+            Ok(output)
         }
     }
 }
@@ -169,9 +198,9 @@ impl Compositor {
     fn new(device: &ID3D11Device, w: u32, h: u32) -> Result<Self> {
         unsafe {
             let context = device.GetImmediateContext()?;
-            let code = compile_shader()?;
+            let code = shader_code()?;
             let mut shader = None;
-            device.CreateComputeShader(&code, None, Some(&mut shader))?;
+            device.CreateComputeShader(code, None, Some(&mut shader))?;
             let mut constants = None;
             device.CreateBuffer(
                 &D3D11_BUFFER_DESC {
@@ -227,6 +256,7 @@ impl Compositor {
                 sampler: sampler.unwrap(),
                 rgb: rgb.unwrap(),
                 texture,
+                source: None,
                 width: w,
                 height: h,
             })
@@ -298,9 +328,17 @@ impl Compositor {
                 0,
                 0,
             );
-            let mut source = None;
-            self.device
-                .CreateShaderResourceView(frame.texture, None, Some(&mut source))?;
+            if self
+                .source
+                .as_ref()
+                .is_none_or(|(texture, _)| texture != frame.texture)
+            {
+                let mut view = None;
+                self.device
+                    .CreateShaderResourceView(frame.texture, None, Some(&mut view))?;
+                self.source = Some((frame.texture.clone(), view.unwrap()));
+            }
+            let source = self.source.as_ref().map(|(_, view)| view.clone());
             self.context.CSSetShader(&self.shader, None);
             self.context
                 .CSSetConstantBuffers(0, Some(&[Some(self.constants.clone())]));
@@ -326,6 +364,15 @@ impl Compositor {
     }
 }
 
+/// D3DCompile took tens of milliseconds on every pipeline rebuild.
+fn shader_code() -> Result<&'static [u8]> {
+    static CODE: OnceLock<Vec<u8>> = OnceLock::new();
+    if let Some(code) = CODE.get() {
+        return Ok(code);
+    }
+    let code = compile_shader()?;
+    Ok(CODE.get_or_init(|| code))
+}
 fn compile_shader() -> Result<Vec<u8>> {
     let source = include_bytes!("composite.hlsl");
     unsafe {

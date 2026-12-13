@@ -90,8 +90,26 @@ input-to-visible-response latency. Results on the user's physical PC are not yet
   surfaces/input credits are unavailable; in-flight textures are not overwritten. Async MFT
   events are polled without the former 100 ms waits. Monotonic timestamps describe actual
   submission time. Capture pacing skips missed deadlines and recovers target FPS after load.
+- Hardware encoders that renegotiate their output type on the first output
+  (`MF_E_TRANSFORM_STREAM_CHANGE`, e.g. Intel Quick Sync) are renegotiated and continue. Up to
+  0.7.0 this was treated as a failure, so every session fell back to CPU encoding, and each
+  discarded async transform (never shut down) kept its threads and ~90 MB for the life of the
+  receiver. Encoders are now released with `IMFShutdown`/`ShutdownObject`. Media Foundation
+  stays started for the process, so a reconnect does not repeat the cold encoder enumeration.
+- Encoding follows screen changes: a change (picture or pointer) is encoded, followed by a
+  quarter second of refinement frames; an unchanged screen is refreshed every 500 ms, well
+  inside the Mac's three-second frozen-picture watchdog. Keyframes are requested on start,
+  reveal, capture recovery and after discarded frames instead of every second; output is
+  dropped until the keyframe arrives, the request is repeated every second, and a pipeline
+  whose submitted pictures yield no usable output for two seconds is rebuilt.
+- One capture/encoder pipeline is reused for the session. It survives hiding the viewer for
+  15 seconds (Space switches), and desktop-duplication loss (UAC, lock screen, mode switches)
+  is recovered on the same device with up to 1 s backoff while the last picture keeps being
+  refreshed. The backoff keeps growing when a reopened duplication is lost again within two
+  seconds. Only new display geometry or a lost device rebuilds the pipeline.
 - The fallback order is GPU surfaces, hardware encoding with CPU conversion, then software.
-  A runtime GPU failure retries with CPU conversion; hardware encoder failure retries software.
+  A path is abandoned only after two consecutive failures without output; rebuilds back off
+  0/250/500/1000/2000 ms.
   The compatibility path preserves cursor/rotation handling and uses row copies for unrotated
   displays. Software conversion uses BT.601 with matching metadata. H.264 remains the codec;
   HEVC/AV1, 4:4:4 and a datagram video transport are not implemented in this version.
@@ -108,10 +126,19 @@ input-to-visible-response latency. Results on the user's physical PC are not yet
   for letterboxing and the Windows primary display's position inside the virtual desktop.
   Mouse-up outside the image still releases its Windows button. Menu bar/Dock overlays retain
   local pointer access. Legacy and desktop connections share one generation-based input owner.
-- Heartbeats run every second; reads/writes time out after five seconds. The Mac releases input
-  and reconnects if no decoded frame arrives for three seconds while viewing. Receiver socket
-  closure/timeout also releases held inputs. The bounded input queue fails closed on overflow;
-  input/control preempt outgoing clipboard fragments.
+- Heartbeats are sent after one idle second; reads/writes time out after five seconds. The Mac
+  releases input and reconnects if no decoded frame arrives for three seconds while viewing.
+  Receiver socket closure/timeout also releases held inputs. The bounded input queue fails
+  closed on overflow; input/control preempt outgoing clipboard fragments.
+- On Windows a single writer thread owns the socket. Control records preempt queued video;
+  pongs, status, statistics and heartbeats are also interleaved between the chunks of a
+  large frame. Display and clipboard records wait for the frame on the wire, because both
+  clients reset video reassembly on Display; a new Display also drops frames queued for the
+  previous picture. The capture
+  loop does not encode while a frame is still being written, so a slow link lowers the frame
+  rate instead of accumulating latency; at most three encoded frames queue, and an overflow
+  discards unsent frames and restarts from a keyframe. Every session end is written to
+  `pairing.log` with its reason, together with the selected encoder.
 - Clipboard synchronization baselines are reset on focus loss, connection and sharing changes.
   New Mac text copied while the Space is inactive is shared only after returning to it;
   reconnecting still discards pending old clipboard content.
@@ -143,7 +170,25 @@ Media Foundation encoder without requiring screen capture. WARP compute tests co
 execute the production cursor/rotation shader for four orientations and color, masked and
 monochrome cursor operations without requiring a physical GPU. Settings bounds, deadline
 recovery, telemetry wire records and bounded CSV reporting also have automated tests. Native macOS and Windows CI jobs
-run tests before packaging `.dmg` and `.msi` artifacts.
+run tests before packaging `.dmg` and `.msi` artifacts. The Windows writer queue (preemption,
+interleaving, Display as a frame barrier, bounded overflow, idle heartbeat, write failure),
+encode cadence, keyframe gate retries, capture-reopen backoff and fallback policy run on every
+platform.
+
+Two Windows tests need an interactive desktop and a hardware encoder, so CI skips them:
+
+```sh
+cargo test -p device-host --lib --locked -- --ignored
+```
+
+`hardware_encoder_streams_and_releases_its_resources` fails on the 0.7.0 encoder (stream
+change error; threads grew 13 → 23 over five encoders). `mac_style_session_streams_steadily_and_cleans_up`
+drives the real listener over loopback with the Mac's handshake and checks the first keyframe,
+frame gaps under the watchdog, pong latency, reveal keyframe, recovery after a three-second
+reader stall, and flat thread/memory use over reconnects. On an Intel UHD (Quick Sync) +
+RTX 3060 laptop at 1920×1080 it used GPU surfaces, sent 16–34 frames in three static seconds
+instead of 180, and kept 12 threads and ~110 MiB private memory across 12 reconnects. Loopback
+results are not a substitute for the physical Mac/Windows acceptance below.
 
 Manual acceptance on a real Mac/Windows pair is still required:
 
