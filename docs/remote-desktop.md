@@ -126,8 +126,12 @@ input-to-visible-response latency. Results on the user's physical PC are not yet
   for letterboxing and the Windows primary display's position inside the virtual desktop.
   Mouse-up outside the image still releases its Windows button. Menu bar/Dock overlays retain
   local pointer access. Legacy and desktop connections share one generation-based input owner.
-- Heartbeats are sent after one idle second; reads/writes time out after five seconds. The Mac
-  releases input and reconnects if no decoded frame arrives for three seconds while viewing.
+- Heartbeats are sent after one idle second; reads/writes time out after five seconds. If no
+  new picture arrives for three seconds while viewing, the Mac releases input, keeps the last
+  picture and asks for a keyframe. There is no keyframe record: a hidden → visible `Active`
+  pair changes the host's epoch, which every desktop host answers with a resync keyframe. The
+  Mac reconnects only after fifteen seconds without a picture. A decode error resets the
+  decoder and asks for a keyframe; eight in a row without a good frame still restart the session.
   Receiver socket closure/timeout also releases held inputs. The bounded input queue fails
   closed on overflow; input/control preempt outgoing clipboard fragments.
 - On Windows a single writer thread owns the socket. Control records preempt queued video;

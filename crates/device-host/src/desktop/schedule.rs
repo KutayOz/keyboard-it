@@ -5,8 +5,8 @@
 use protocol::desktop::h264_keyframe;
 use std::time::{Duration, Instant};
 
-/// The Mac viewer drops the session after three seconds without a new picture
-/// (viewer.rs). Re-encoding an unchanged desktop at full rate cost ~14 Mbps, so
+/// The Mac viewer blocks input after three seconds without a new picture and
+/// asks for a keyframe; older viewers drop the session. Re-encoding an unchanged desktop at full rate cost ~14 Mbps, so
 /// an idle screen sends one refresh per keepalive instead.
 pub const KEEPALIVE: Duration = Duration::from_millis(500);
 const BACKOFF: [Duration; 5] = [

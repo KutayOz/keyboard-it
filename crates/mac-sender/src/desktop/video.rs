@@ -358,6 +358,52 @@ impl Drop for Decoder {
         self.clear();
     }
 }
+
+/// Undecodable frames in a row, without one good frame between them, before the
+/// session is restarted anyway. A single bad access unit, or a decompression
+/// session VideoToolbox invalidated across sleep, used to end the whole session.
+pub const MAX_DECODE_FAILURES: u32 = 8;
+
+pub enum Decoded {
+    Frame(Frame),
+    /// Nothing to show yet, e.g. P-frames while waiting for the next keyframe.
+    Pending,
+    /// The decoder was reset after this error; ask the host for a keyframe.
+    Resync(String),
+}
+
+#[derive(Default)]
+pub struct RecoveringDecoder {
+    decoder: Decoder,
+    failures: u32,
+}
+impl RecoveringDecoder {
+    /// For a new Display. Hosts answer every keyframe request with one, so the
+    /// failure count must survive it, or a decoder that rejects every keyframe
+    /// would resync forever instead of ending the session.
+    pub fn reset(&mut self) {
+        self.decoder = Decoder::default();
+    }
+    pub fn decode(&mut self, data: &[u8]) -> Result<Decoded, String> {
+        match self.decoder.decode(data) {
+            Ok(Some(frame)) => {
+                self.failures = 0;
+                Ok(Decoded::Frame(frame))
+            }
+            Ok(None) => Ok(Decoded::Pending),
+            Err(e) => {
+                self.failures += 1;
+                if self.failures > MAX_DECODE_FAILURES {
+                    return Err(e);
+                }
+                // Drop the parameter sets too: the next keyframe carries fresh
+                // ones, and until then P-frames decode to nothing, not garbage.
+                self.reset();
+                Ok(Decoded::Resync(e))
+            }
+        }
+    }
+}
 fn annex_b(data: &[u8]) -> Result<Vec<&[u8]>, String> {
     let mut starts = vec![];
     let mut i = 0;
@@ -412,5 +458,35 @@ mod decode_tests {
             .expect("VideoToolbox must produce an image");
         let sample = frame.sample().unwrap();
         assert!(!sample.0.is_null());
+    }
+
+    #[test]
+    fn a_bad_frame_resyncs_and_the_next_keyframe_recovers() {
+        let key = include_bytes!("../../tests/fixtures/desktop.h264");
+        let mut decoder = RecoveringDecoder::default();
+        assert!(matches!(decoder.decode(key), Ok(Decoded::Frame(_))));
+        for _ in 0..MAX_DECODE_FAILURES {
+            assert!(matches!(decoder.decode(&[1, 2, 3]), Ok(Decoded::Resync(_))));
+        }
+        // A reset decoder has no parameter sets, so it waits for a keyframe.
+        assert!(matches!(
+            decoder.decode(&[0, 0, 1, 0x41, 1]),
+            Ok(Decoded::Pending)
+        ));
+        assert!(matches!(decoder.decode(key), Ok(Decoded::Frame(_))));
+        // A good frame starts the failure budget over.
+        assert!(matches!(decoder.decode(&[1, 2, 3]), Ok(Decoded::Resync(_))));
+    }
+
+    #[test]
+    fn a_stream_that_never_decodes_still_ends_the_session() {
+        let mut decoder = RecoveringDecoder::default();
+        for _ in 0..MAX_DECODE_FAILURES {
+            assert!(matches!(decoder.decode(&[1, 2, 3]), Ok(Decoded::Resync(_))));
+            // Each keyframe request brings a new Display, which must not
+            // restart the failure budget.
+            decoder.reset();
+        }
+        assert!(decoder.decode(&[1, 2, 3]).is_err());
     }
 }

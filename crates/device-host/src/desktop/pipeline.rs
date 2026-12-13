@@ -195,7 +195,8 @@ impl Pipeline {
         Ok((self.encoder.poll()?, false))
     }
     /// The last picture keeps being refreshed while duplication is unavailable,
-    /// so the viewer's frozen-picture watchdog does not tear the session down.
+    /// so the viewer's frozen-picture watchdog neither blocks input nor, in older
+    /// viewers, tears the session down.
     fn capture_step(&mut self, now: Instant) -> Result<bool, Failure> {
         if self.reopen.lost() {
             if !self.reopen.due(now) {

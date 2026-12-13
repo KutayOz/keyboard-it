@@ -52,7 +52,15 @@ pub struct Shared {
     pub input_enabled: AtomicBool,
     pub desktop_mode: AtomicBool,
     pub clipboard: AtomicBool,
+    /// Serializes `Active` records, so a keyframe request racing a hide cannot
+    /// leave the host streaming to a hidden viewer.
+    active: Mutex<()>,
+    keyframe_requested: Mutex<Option<Instant>>,
 }
+/// Minimum gap between keyframe requests. The 0.7.1 host's own keyframe gate
+/// retries every second, and a 0.7.0 host rebuilds its whole capture/encoder
+/// pipeline for each request, so asking faster would only add load.
+const KEYFRAME_RETRY: Duration = Duration::from_secs(4);
 impl Shared {
     /// False means overflow/disconnection; close the socket so held inputs are released.
     fn enqueue(&self, msg: Message) -> bool {
@@ -100,7 +108,37 @@ impl Shared {
             input_enabled: AtomicBool::new(permissions.input),
             desktop_mode: AtomicBool::new(cfg.desktop_mode),
             clipboard: AtomicBool::new(cfg.clipboard_enabled && permissions.clipboard),
+            active: Mutex::new(()),
+            keyframe_requested: Mutex::new(None),
         }
+    }
+
+    /// Hosts have no keyframe-request record. Every desktop-capable host answers
+    /// a hidden → visible `Active` pair with a resync keyframe (its epoch
+    /// changes), so a broken decoder or a frozen picture can recover without a
+    /// reconnect; a new record would need a feature bit and end sessions with
+    /// 0.7.1 and older hosts. The host also releases held input on the hidden
+    /// half, which is the safe side. False means the queue overflowed.
+    fn request_keyframe(&self, now: Instant) -> bool {
+        let _active = self.active.lock().unwrap();
+        if !self.visible.load(Ordering::SeqCst) {
+            return true;
+        }
+        {
+            let mut last = self.keyframe_requested.lock().unwrap();
+            if last.is_some_and(|t| now.saturating_duration_since(t) < KEYFRAME_RETRY) {
+                return true;
+            }
+            *last = Some(now);
+        }
+        let clipboard = self.clipboard.load(Ordering::SeqCst);
+        self.enqueue(Message::Active {
+            visible: false,
+            clipboard,
+        }) && self.enqueue(Message::Active {
+            visible: true,
+            clipboard,
+        })
     }
 
     fn current_generation(&self, generation: u64) -> io::Result<std::sync::MutexGuard<'_, ()>> {
@@ -164,8 +202,16 @@ pub fn disconnect() {
     }
     shared().snapshot.lock().unwrap().ready = false;
 }
+/// Takes the `active` lock, then the routing lock: never call it while holding
+/// the routing lock or the snapshot.
+pub fn request_keyframe() {
+    if !shared().request_keyframe(Instant::now()) {
+        disconnect();
+    }
+}
 pub fn set_visible(visible: bool) {
     let s = shared();
+    let _active = s.active.lock().unwrap();
     let visible =
         visible && s.allow_screen.load(Ordering::SeqCst) && s.viewer_armed.load(Ordering::SeqCst);
     if s.visible.swap(visible, Ordering::SeqCst) != visible {
@@ -191,6 +237,8 @@ pub fn toggle_mode() {
 }
 pub fn toggle_clipboard() {
     let s = shared();
+    // A keyframe request racing this must not resend the old clipboard flag.
+    let _active = s.active.lock().unwrap();
     let enabled = !s.clipboard.load(Ordering::SeqCst) && s.allow_clipboard.load(Ordering::SeqCst);
     s.clipboard.store(enabled, Ordering::SeqCst);
     let _ = Config::update(|c| c.clipboard_enabled = enabled);
@@ -411,6 +459,8 @@ fn session(channel: Channel, cfg: &Config, generation: u64) -> io::Result<()> {
         .into();
     }
     shared().metrics.lock().unwrap().reset();
+    // The first resync of a new session must not wait out the last one's request.
+    *shared().keyframe_requested.lock().unwrap() = None;
     drop(route);
     let settings = cfg.stream.normalized();
     *shared().settings.lock().unwrap() = settings;
@@ -467,17 +517,18 @@ fn session(channel: Channel, cfg: &Config, generation: u64) -> io::Result<()> {
     let result = (|| -> io::Result<()> {
         let mut video_assembly = Assembly::default();
         let mut clip_assembly = Assembly::default();
-        let mut decoder = video::Decoder::default();
+        let mut decoder = video::RecoveringDecoder::default();
+        let mut resync_pending = false;
         loop {
             let msg = reader.recv()?;
-            let _route = shared().current_generation(generation)?;
+            let route = shared().current_generation(generation)?;
             match msg {
                 Message::Heartbeat => {}
                 Message::Pong(id) => shared().metrics.lock().unwrap().pong(id),
                 Message::Stats(stats) => shared().metrics.lock().unwrap().host(stats),
                 Message::Display(d) => {
                     shared().frame.lock().unwrap().take();
-                    decoder = video::Decoder::default();
+                    decoder.reset();
                     video_assembly.clear();
                     let mut snap = shared().snapshot.lock().unwrap();
                     snap.display = Some(d);
@@ -501,15 +552,25 @@ fn session(channel: Channel, cfg: &Config, generation: u64) -> io::Result<()> {
                     {
                         if shared().visible.load(Ordering::SeqCst) {
                             let started = Instant::now();
-                            let frame = decoder.decode(&data).map_err(io::Error::other)?;
-                            if let Some(frame) = frame {
-                                let replaced =
-                                    shared().frame.lock().unwrap().replace(frame).is_some();
-                                shared()
-                                    .metrics
-                                    .lock()
-                                    .unwrap()
-                                    .decoded(started.elapsed().as_micros() as u64, replaced);
+                            // The last good picture stays up while the host
+                            // sends a keyframe to restart from.
+                            match decoder.decode(&data).map_err(io::Error::other)? {
+                                video::Decoded::Frame(frame) => {
+                                    let replaced =
+                                        shared().frame.lock().unwrap().replace(frame).is_some();
+                                    shared()
+                                        .metrics
+                                        .lock()
+                                        .unwrap()
+                                        .decoded(started.elapsed().as_micros() as u64, replaced);
+                                    resync_pending = false;
+                                }
+                                video::Decoded::Pending => {}
+                                video::Decoded::Resync(e) => {
+                                    resync_pending = true;
+                                    shared().snapshot.lock().unwrap().status =
+                                        format!("Görüntü çözülemedi, yeni kare isteniyor — {e}");
+                                }
                             }
                         }
                     }
@@ -534,6 +595,18 @@ fn session(channel: Channel, cfg: &Config, generation: u64) -> io::Result<()> {
                     }
                 }
                 _ => return Err(io::Error::other("Beklenmeyen masaüstü mesajı")),
+            }
+            drop(route);
+            // Retried on every record until a frame decodes: heartbeats and pongs
+            // arrive at least every second, while the viewer's watchdog only
+            // covers a picture it has already shown. A hidden viewer gets its
+            // keyframe from the reveal instead.
+            if resync_pending {
+                if shared().visible.load(Ordering::SeqCst) {
+                    request_keyframe();
+                } else {
+                    resync_pending = false;
+                }
             }
         }
     })();
@@ -656,6 +729,45 @@ mod switching_tests {
         assert!(rx.try_recv().is_err());
         assert!(s.enqueue(Message::ReleaseAll));
         assert!(matches!(rx.try_recv().unwrap(), Message::ReleaseAll));
+    }
+
+    #[test]
+    fn keyframe_requests_toggle_active_only_while_visible_and_are_rate_limited() {
+        let s = Shared::new(&Config::default());
+        let (tx, rx) = mpsc::sync_channel(8);
+        *s.outgoing.lock().unwrap() = Some(tx);
+        let t = Instant::now();
+        assert!(s.request_keyframe(t));
+        assert!(
+            rx.try_recv().is_err(),
+            "a hidden viewer must stay hidden on the host"
+        );
+        s.visible.store(true, Ordering::SeqCst);
+        assert!(s.request_keyframe(t));
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            Message::Active { visible: false, .. }
+        ));
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            Message::Active { visible: true, .. }
+        ));
+        assert!(s.request_keyframe(t + KEYFRAME_RETRY / 2));
+        assert!(rx.try_recv().is_err());
+        assert!(s.request_keyframe(t + KEYFRAME_RETRY));
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            Message::Active { visible: false, .. }
+        ));
+    }
+
+    #[test]
+    fn a_full_queue_reports_overflow_so_the_session_restarts() {
+        let s = Shared::new(&Config::default());
+        let (tx, _rx) = mpsc::sync_channel(1);
+        *s.outgoing.lock().unwrap() = Some(tx);
+        s.visible.store(true, Ordering::SeqCst);
+        assert!(!s.request_keyframe(Instant::now()));
     }
 }
 

@@ -576,8 +576,8 @@ mod tests {
             .unwrap_or_default()
     }
 
-    /// The Mac viewer disconnects after 3 s without a picture and reads with a 5 s
-    /// timeout. This drives the real host the way the Mac does and checks every
+    /// Older Mac viewers disconnect after 3 s without a picture (newer ones block
+    /// input and ask for a keyframe), and all read with a 5 s timeout. This drives the real host the way the Mac does and checks every
     /// condition that used to turn into a reconnect storm.
     #[test]
     #[ignore = "needs an interactive Windows desktop"]

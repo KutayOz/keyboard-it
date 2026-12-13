@@ -27,6 +27,29 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// Input pauses once the picture is this old; the session itself stays up.
+const FROZEN: Duration = Duration::from_secs(3);
+/// No picture despite keyframe requests: the host's stream is stuck.
+const GIVE_UP: Duration = Duration::from_secs(15);
+const STALLED: &str = "Görüntü bekleniyor — son görüntü korunuyor…";
+
+/// Marks a stall once. True means input was live and must be released.
+fn pause_for_stall(snap: &mut super::Snapshot, saved: &mut Option<String>) -> bool {
+    if !std::mem::replace(&mut snap.ready, false) {
+        return false;
+    }
+    *saved = Some(std::mem::replace(&mut snap.status, STALLED.into()));
+    true
+}
+/// A presented frame ends a stall. Host status that arrived meanwhile wins.
+fn resume_after_stall(snap: &mut super::Snapshot, saved: &mut Option<String>) {
+    if let Some(before) = saved.take() {
+        if snap.status == STALLED {
+            snap.status = before;
+        }
+    }
+}
+
 thread_local! { static VIEWER:RefCell<Option<Retained<Viewer>>>=const {RefCell::new(None)}; static FN:RefCell<(bool,Option<Instant>)>=const {RefCell::new((false,None))}; }
 struct Ivars {
     window: Retained<NSWindow>,
@@ -36,6 +59,8 @@ struct Ivars {
     clipboard: RefCell<ClipboardSync>,
     last_active: Cell<bool>,
     last_frame: Cell<Option<Instant>>,
+    /// The status a stall replaced, restored when frames resume.
+    stalled_status: RefCell<Option<String>>,
     last_connection: Cell<u64>,
     last_target: Cell<u64>,
     last_clipboard: Cell<bool>,
@@ -120,6 +145,7 @@ impl Viewer {
             clipboard: RefCell::new(ClipboardSync::default()),
             last_active: Cell::new(false),
             last_frame: Cell::new(None),
+            stalled_status: RefCell::new(None),
             last_connection: Cell::new(0),
             last_target: Cell::new(0),
             last_clipboard: Cell::new(true),
@@ -244,6 +270,7 @@ impl Viewer {
                     if snap.connected {
                         snap.ready = true;
                     }
+                    resume_after_stall(&mut snap, &mut iv.stalled_status.borrow_mut());
                 },
                 Err(e) => {
                     s.snapshot.lock().unwrap().status = e;
@@ -261,6 +288,7 @@ impl Viewer {
                 let _: () = msg_send![&*iv.layer, flushAndRemoveImage];
             }
             iv.last_frame.set(None);
+            iv.stalled_status.take();
             iv.clipboard.borrow_mut().reset(read_clipboard());
             FN.with(|state| *state.borrow_mut() = (false, None));
             iv.window.setTitle(ns_string!("Uzak cihaz — keyboard-it"));
@@ -291,6 +319,7 @@ impl Viewer {
             iv.clipboard.borrow_mut().reset(read_clipboard());
             s.snapshot.lock().unwrap().received_clipboard = None;
             iv.last_frame.set(None);
+            iv.stalled_status.take();
         }
         iv.layer.setFrame(iv.view.bounds());
         iv.stats_label.setFrame(NSRect::new(
@@ -315,16 +344,30 @@ impl Viewer {
         }
         if active {
             // A live TCP connection is not enough: never type into a frozen picture.
-            if iv
-                .last_frame
-                .get()
-                .is_some_and(|t| t.elapsed() > Duration::from_secs(3))
-            {
-                s.snapshot.lock().unwrap().ready = false;
-                send(Message::ReleaseAll);
-                s.snapshot.lock().unwrap().status = "Görüntü durdu — yeniden bağlanılıyor…".into();
-                super::disconnect();
-                iv.last_frame.set(None);
+            // Reconnecting after 3 s hard-dropped brief network stalls and idle
+            // screens on older hosts, so first keep the last picture and ask for
+            // a keyframe. A 0.7.1 host answers pings from a thread of its own, so
+            // a stuck stream never hits the socket timeout: reconnect after
+            // GIVE_UP, which rebuilds the host session.
+            match iv.last_frame.get().map(|t| t.elapsed()) {
+                Some(age) if age > GIVE_UP => {
+                    s.snapshot.lock().unwrap().status =
+                        "Görüntü gelmiyor — yeniden bağlanılıyor…".into();
+                    super::disconnect();
+                    iv.last_frame.set(None);
+                    iv.stalled_status.take();
+                }
+                Some(age) if age > FROZEN => {
+                    let paused = pause_for_stall(
+                        &mut s.snapshot.lock().unwrap(),
+                        &mut iv.stalled_status.borrow_mut(),
+                    );
+                    if paused {
+                        send(Message::ReleaseAll);
+                    }
+                    super::request_keyframe();
+                }
+                _ => {}
             }
             if s.clipboard.load(Ordering::SeqCst) && s.snapshot.lock().unwrap().ready {
                 let remote = s.snapshot.lock().unwrap().received_clipboard.take();
@@ -678,4 +721,45 @@ pub fn check_viewer() -> std::io::Result<()> {
     }
     println!("Native viewer, VideoToolbox and display layer smoke check passed.");
     Ok(())
+}
+
+#[cfg(test)]
+mod stall_tests {
+    use super::*;
+    use crate::desktop::Snapshot;
+
+    fn live(status: &str) -> Snapshot {
+        Snapshot {
+            ready: true,
+            status: status.into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_stall_releases_input_once_and_a_frame_restores_the_status() {
+        let mut snap = live("1920 × 1080 · 60 FPS");
+        let mut saved = None;
+        assert!(pause_for_stall(&mut snap, &mut saved));
+        assert!(!snap.ready);
+        assert_eq!(snap.status, STALLED);
+        assert!(
+            !pause_for_stall(&mut snap, &mut saved),
+            "ReleaseAll goes out once per stall"
+        );
+        snap.ready = true;
+        resume_after_stall(&mut snap, &mut saved);
+        assert_eq!(snap.status, "1920 × 1080 · 60 FPS");
+        assert!(saved.is_none());
+    }
+
+    #[test]
+    fn host_status_that_arrives_during_a_stall_is_kept() {
+        let mut snap = live("1920 × 1080 · 60 FPS");
+        let mut saved = None;
+        pause_for_stall(&mut snap, &mut saved);
+        snap.status = "Windows ekranı şu an kullanılamıyor — son görüntü korunuyor…".into();
+        resume_after_stall(&mut snap, &mut saved);
+        assert!(snap.status.starts_with("Windows ekranı"));
+    }
 }
