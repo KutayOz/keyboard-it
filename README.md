@@ -355,3 +355,13 @@ H.264 viewing and touch control, an explicit Mac input-host mode with local pair
 and revocation, and negotiated Unicode text input. Mac screen sharing remains unsupported.
 The Android and native tests are distinguished from physical phone/tablet validation in
 [Android controller documentation](docs/android-controller.md).
+
+### 0.7.1 Windows desktop stability
+
+Fixes Mac remote-desktop freezes and disconnects on Windows PCs with Intel Quick Sync: the
+encoder's first-output stream change is renegotiated instead of falling back to software, and
+hardware encoders are shut down instead of leaking threads and memory on every session. The
+host encodes only screen changes, keeps the picture alive through UAC prompts and display
+switches, sends pongs and status between video chunks, and logs every session end. The wire
+protocol is unchanged; only the Windows app needs updating. See
+[Remote desktop](docs/remote-desktop.md).

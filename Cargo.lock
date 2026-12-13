@@ -234,14 +234,14 @@ dependencies = [
 
 [[package]]
 name = "android-adapter"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "protocol",
 ]
 
 [[package]]
 name = "android-native"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "controller-client",
  "jni 0.21.1",
@@ -965,7 +965,7 @@ dependencies = [
 
 [[package]]
 name = "controller-client"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "protocol",
  "serde",
@@ -1249,7 +1249,7 @@ dependencies = [
 
 [[package]]
 name = "device-host"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "controller-client",
  "core-graphics 0.25.0",
@@ -3070,7 +3070,7 @@ dependencies = [
 
 [[package]]
 name = "mac-sender"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "android-adapter",
  "block2 0.6.2",
@@ -4105,7 +4105,7 @@ dependencies = [
 
 [[package]]
 name = "protocol"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "blake2",
  "directories",
@@ -5905,7 +5905,7 @@ checksum = "a28ac98ddc8b9274cb41bb4d9d4d5c425b6020c50c46f25559911905610b4a88"
 
 [[package]]
 name = "win-receiver"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "device-host",
  "protocol",
