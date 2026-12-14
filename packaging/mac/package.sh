@@ -3,7 +3,7 @@
 # Builds release -> keyboard-it.app (menu-bar agent) -> keyboard-it-<version>.dmg
 # Tools: cargo + codesign + dmgbuild (pip; auto-installed if missing).
 #
-# Usage:   packaging/mac/package.sh
+# Usage:   packaging/mac/package.sh [--app-only]
 # Output:  dist/keyboard-it.app  and  dist/keyboard-it-<version>.dmg
 set -euo pipefail
 
@@ -32,7 +32,7 @@ if [ ! -f "$ICNS" ]; then
 fi
 
 echo "==> building release (opt-level=3, lto) — this can take a while"
-cargo build --release -p mac-sender
+cargo build --locked --release -p mac-sender
 
 echo "==> assembling $APP_NAME.app skeleton"
 rm -rf "$APP"
@@ -136,6 +136,12 @@ fi
 # checked here rather than discovered as a mysterious failure to start.
 codesign -v "$APP" || { echo "   signature does not verify — refusing to ship it"; exit 1; }
 echo "   requirement: $(codesign -d -r- "$APP" 2>/dev/null | tail -1)"
+
+# A local build needs neither a disk image nor a Python environment.
+if [[ "${1:-}" == "--app-only" ]]; then
+  echo "Built $APP"
+  exit 0
+fi
 
 # Branded installer window (background + fixed icon layout) via dmgbuild.
 # The retina background TIFF is committed; regenerate with make_dmg_background.py.

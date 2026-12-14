@@ -18,7 +18,7 @@ use objc2_foundation::{
 };
 use objc2_quartz_core::{CADisplayLink, CAFrameRateRange, CALayer};
 use protocol::{
-    desktop::{ClipboardSync, Message},
+    desktop::{ClipboardSync, Cursor, Message},
     InputEvent, KeyEvent, MsgType,
 };
 use std::{
@@ -57,6 +57,8 @@ struct Ivars {
     layer: Retained<CALayer>,
     label: Retained<NSTextField>,
     clipboard: RefCell<ClipboardSync>,
+    clipboard_count: Cell<Option<isize>>,
+    blocked_since: Cell<Option<Instant>>,
     last_active: Cell<bool>,
     last_frame: Cell<Option<Instant>>,
     /// The status a stall replaced, restored when frames resume.
@@ -64,7 +66,8 @@ struct Ivars {
     last_connection: Cell<u64>,
     last_target: Cell<u64>,
     last_clipboard: Cell<bool>,
-    cursor_hidden: Cell<bool>,
+    cursor: Cell<Option<Cursor>>,
+    align_on_open: Cell<bool>,
     display_link: RefCell<Option<Retained<CADisplayLink>>>,
     stats_label: Retained<NSTextField>,
 }
@@ -143,13 +146,16 @@ impl Viewer {
             layer,
             label,
             clipboard: RefCell::new(ClipboardSync::default()),
+            clipboard_count: Cell::new(None),
+            blocked_since: Cell::new(None),
             last_active: Cell::new(false),
             last_frame: Cell::new(None),
             stalled_status: RefCell::new(None),
             last_connection: Cell::new(0),
             last_target: Cell::new(0),
             last_clipboard: Cell::new(true),
-            cursor_hidden: Cell::new(false),
+            cursor: Cell::new(None),
+            align_on_open: Cell::new(false),
             display_link: RefCell::new(None),
             stats_label,
         });
@@ -168,10 +174,11 @@ impl Viewer {
                     .view
                     .displayLinkWithTarget_selector(&this, sel!(displayTick:));
                 link.setPreferredFrameRateRange(CAFrameRateRange {
-                    minimum: 30.,
+                    minimum: 60.,
                     maximum: 120.,
                     preferred: 120.,
                 });
+                link.setPaused(true);
                 link.addToRunLoop_forMode(&NSRunLoop::mainRunLoop(), NSRunLoopCommonModes);
                 *this.ivars().display_link.borrow_mut() = Some(link);
             }
@@ -205,18 +212,29 @@ impl Viewer {
             && w.isOnActiveSpace()
             && NSApplication::sharedApplication(self.mtm()).isActive()
     }
-    fn cursor(&self, hidden: bool) {
-        if self.ivars().cursor_hidden.replace(hidden) != hidden {
-            if hidden {
-                NSCursor::hide();
-            } else {
-                NSCursor::unhide();
-            }
+    fn cursor(&self, next: Option<Cursor>) {
+        let last = self.ivars().cursor.replace(next);
+        if last == next {
+            return;
+        }
+        if last == Some(Cursor::Embedded) {
+            NSCursor::unhide();
+        }
+        // Use the native pointer for immediate motion. Older hosts and custom
+        // Windows cursors still draw into the video and need a balanced hide.
+        #[allow(deprecated)] // The newer axis resize APIs require macOS 15.
+        match next {
+            Some(Cursor::Embedded) => NSCursor::hide(),
+            Some(Cursor::Text) => NSCursor::IBeamCursor().set(),
+            Some(Cursor::Hand) => NSCursor::pointingHandCursor().set(),
+            Some(Cursor::Crosshair) => NSCursor::crosshairCursor().set(),
+            Some(Cursor::Horizontal) => NSCursor::resizeLeftRightCursor().set(),
+            Some(Cursor::Vertical) => NSCursor::resizeUpDownCursor().set(),
+            Some(Cursor::Arrow) | None => NSCursor::arrowCursor().set(),
         }
     }
-    fn pointer(&self) -> Option<(u16, u16)> {
+    fn pointer(&self, screen_point: NSPoint) -> Option<(u16, u16)> {
         let iv = self.ivars();
-        let screen_point = NSEvent::mouseLocation();
         if NSWindow::windowNumberAtPoint_belowWindowWithWindowNumber(screen_point, 0, self.mtm())
             != iv.window.windowNumber()
         {
@@ -238,45 +256,94 @@ impl Viewer {
             )
         })
     }
+    fn reset_clipboard(&self) {
+        let iv = self.ivars();
+        let baseline = if shared().clipboard.load(Ordering::SeqCst) {
+            iv.clipboard_count
+                .set(Some(NSPasteboard::generalPasteboard().changeCount()));
+            read_clipboard()
+        } else {
+            iv.clipboard_count.set(None);
+            None
+        };
+        iv.clipboard.borrow_mut().reset(baseline);
+    }
     fn deactivate(&self) {
-        self.cursor(false);
+        self.cursor(None);
         set_visible(false);
-        self.ivars().last_active.set(false);
-        self.ivars().last_frame.set(None);
-        self.ivars().clipboard.borrow_mut().reset(read_clipboard());
+        let iv = self.ivars();
+        if let Some(link) = iv.display_link.borrow().as_ref() {
+            link.setPaused(true);
+        }
+        iv.last_active.set(false);
+        iv.align_on_open.set(false);
+        iv.last_frame.set(None);
+        iv.blocked_since.set(None);
+        iv.stalled_status.take();
+        FN.with(|state| *state.borrow_mut() = (false, None));
+        // Never request promised pasteboard contents inside the event tap.
+        // Compare the change count on return so copies made away still sync.
+        if shared().clipboard.load(Ordering::SeqCst) {
+            iv.clipboard_count
+                .set(Some(NSPasteboard::generalPasteboard().changeCount()));
+        }
         // Retain the last rendered image for Mission Control's Space thumbnail;
         // ready=false still prevents input until a fresh frame arrives on return.
     }
     fn present_frame(&self) {
         let s = shared();
-        if !self.focused() || !s.visible.load(Ordering::SeqCst) {
+        if !s.visible.load(Ordering::SeqCst) || !self.focused() {
             return;
         }
         let iv = self.ivars();
-        if let Some(frame) = s.frame.lock().unwrap().take() {
-            match frame.sample() {
-                Ok(sample) => unsafe {
-                    let ready: bool = msg_send![&*iv.layer, isReadyForMoreMediaData];
-                    if !ready {
-                        let _: () = msg_send![&*iv.layer, flush];
-                    }
-                    let _: () = msg_send![&*iv.layer,enqueueSampleBuffer:sample.0];
-                    s.metrics
-                        .lock()
-                        .unwrap()
-                        .presented(frame.1.elapsed().as_micros() as u64);
-                    iv.last_frame.set(Some(Instant::now()));
-                    let mut snap = s.snapshot.lock().unwrap();
-                    if snap.connected {
-                        snap.ready = true;
-                    }
-                    resume_after_stall(&mut snap, &mut iv.stalled_status.borrow_mut());
-                },
-                Err(e) => {
-                    s.snapshot.lock().unwrap().status = e;
-                    s.snapshot.lock().unwrap().ready = false;
-                }
+        // Shape records may arrive with the mouse stationary and no video.
+        // Apply them at the next refresh, independently of the 100 ms UI timer.
+        if let Some(current) = iv.cursor.get() {
+            let snap = s.snapshot.lock().unwrap();
+            let next = (snap.connected
+                && snap.ready
+                && s.input_enabled.load(Ordering::SeqCst)
+                && s.allow_input.load(Ordering::SeqCst))
+            .then_some(snap.cursor);
+            drop(snap);
+            if next != Some(current) {
+                self.cursor(next);
             }
+        }
+        let revision = s.view_revision.load(Ordering::SeqCst);
+        if s.frame.lock().unwrap().is_none() {
+            return;
+        }
+        // Brief backpressure: leave the replaceable slot intact until next
+        // refresh. Flush only a failed renderer or a persistently full one.
+        unsafe {
+            let ready: bool = msg_send![&*iv.layer, isReadyForMoreMediaData];
+            if !ready {
+                let status: isize = msg_send![&*iv.layer, status];
+                let since = iv.blocked_since.get().unwrap_or_else(Instant::now);
+                iv.blocked_since.set(Some(since));
+                if status != 2 && since.elapsed() < Duration::from_millis(100) {
+                    return;
+                }
+                let _: () = msg_send![&*iv.layer, flush];
+            }
+        }
+        iv.blocked_since.set(None);
+        let sample = s.frame.lock().unwrap().take();
+        let Some(sample) = sample else { return };
+        if !s.view_is_current(revision) {
+            return;
+        }
+        let queued_us = sample.1.elapsed().as_micros() as u64;
+        unsafe {
+            let _: () = msg_send![&*iv.layer, enqueueSampleBuffer:sample.0];
+        }
+        s.metrics.lock().unwrap().presented(queued_us);
+        let mut snap = s.snapshot.lock().unwrap();
+        if snap.connected && s.view_is_current(revision) {
+            iv.last_frame.set(Some(Instant::now()));
+            snap.ready = true;
+            resume_after_stall(&mut snap, &mut iv.stalled_status.borrow_mut());
         }
     }
     fn update(&self) {
@@ -289,7 +356,7 @@ impl Viewer {
             }
             iv.last_frame.set(None);
             iv.stalled_status.take();
-            iv.clipboard.borrow_mut().reset(read_clipboard());
+            self.reset_clipboard();
             FN.with(|state| *state.borrow_mut() = (false, None));
             iv.window.setTitle(ns_string!("Uzak cihaz — keyboard-it"));
         }
@@ -299,15 +366,13 @@ impl Viewer {
             && s.desktop_mode.load(Ordering::SeqCst)
             && !s.paused.load(Ordering::SeqCst);
         if active != iv.last_active.replace(active) {
-            // Remember the clipboard on departure. A NEW copy made in a Mac
-            // app while this Space is inactive is sent after returning (never
-            // while inactive). Reconnects reset the baseline separately below.
-            if !active {
-                iv.clipboard.borrow_mut().reset(read_clipboard());
-            }
             s.snapshot.lock().unwrap().received_clipboard = None;
-            set_visible(active);
-            if !active {
+            if active {
+                set_visible(true);
+                if let Some(link) = iv.display_link.borrow().as_ref() {
+                    link.setPaused(false);
+                }
+            } else {
                 self.deactivate();
             }
         }
@@ -316,31 +381,38 @@ impl Viewer {
         let connection_changed = iv.last_connection.replace(epoch) != epoch;
         let sharing_changed = iv.last_clipboard.replace(share) != share;
         if connection_changed || sharing_changed {
-            iv.clipboard.borrow_mut().reset(read_clipboard());
+            self.reset_clipboard();
             s.snapshot.lock().unwrap().received_clipboard = None;
             iv.last_frame.set(None);
             iv.stalled_status.take();
         }
-        iv.layer.setFrame(iv.view.bounds());
-        iv.stats_label.setFrame(NSRect::new(
+        let bounds = iv.view.bounds();
+        if iv.layer.frame() != bounds {
+            iv.layer.setFrame(bounds);
+        }
+        let stats_frame = NSRect::new(
             NSPoint::new(20., 48.),
-            NSSize::new((iv.view.bounds().size.width - 40.).max(100.), 62.),
-        ));
+            NSSize::new((bounds.size.width - 40.).max(100.), 62.),
+        );
+        if iv.stats_label.frame() != stats_frame {
+            iv.stats_label.setFrame(stats_frame);
+        }
         let d = s.snapshot.lock().unwrap().display.clone();
         let settings = *s.settings.lock().unwrap();
         if let Some(d) = d {
-            s.metrics
-                .lock()
-                .unwrap()
-                .tick(d.width, d.height, settings.fps, active);
+            let mut metrics = s.metrics.lock().unwrap();
+            metrics.cursor = iv.cursor.get();
+            metrics.tick(d.width, d.height, settings.fps, active);
         }
         iv.stats_label
             .setHidden(!active || !s.stats_visible.load(Ordering::SeqCst));
         if s.stats_visible.load(Ordering::SeqCst) {
             let status = s.snapshot.lock().unwrap().status.clone();
             let summary = s.metrics.lock().unwrap().summary.clone();
-            iv.stats_label
-                .setStringValue(&NSString::from_str(&format!("{status}\n{summary}")));
+            let text = format!("{status}\n{summary}");
+            if iv.stats_label.stringValue().to_string() != text {
+                iv.stats_label.setStringValue(&NSString::from_str(&text));
+            }
         }
         if active {
             // A live TCP connection is not enough: never type into a frozen picture.
@@ -373,10 +445,20 @@ impl Viewer {
                 let remote = s.snapshot.lock().unwrap().received_clipboard.take();
                 if let Some((id, text)) = remote {
                     if iv.clipboard.borrow_mut().remote(id, &text) && !write_clipboard(&text) {
-                        iv.clipboard.borrow_mut().reset(read_clipboard());
+                        self.reset_clipboard();
                     }
                 }
-                if let Some(text) = iv.clipboard.borrow_mut().local_change(read_clipboard()) {
+                let count = NSPasteboard::generalPasteboard().changeCount();
+                let changed = if iv.clipboard_count.get() != Some(count) {
+                    let text = read_clipboard();
+                    if text.is_some() {
+                        iv.clipboard_count.set(Some(count));
+                    }
+                    iv.clipboard.borrow_mut().local_change(text)
+                } else {
+                    None
+                };
+                if let Some(text) = changed {
                     static ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
                     if let Ok(chunks) = protocol::desktop::clipboard_chunks(
                         ID.fetch_add(1, Ordering::Relaxed),
@@ -395,12 +477,12 @@ impl Viewer {
             && snap.connected
             && s.input_enabled.load(Ordering::SeqCst)
             && s.allow_input.load(Ordering::SeqCst);
-        if let Some(d) = &snap.display {
-            iv.window.setTitle(&NSString::from_str(&format!(
+        let title = snap.display.as_ref().map(|d| {
+            format!(
                 "{} — {} × {} — keyboard-it",
                 snap.device_name, d.width, d.height
-            )));
-        }
+            )
+        });
         let text = if !s.viewer_armed.load(Ordering::SeqCst) {
             "Menüden Ekranı Aç ile seçili cihazı açın"
         } else if !s.allow_screen.load(Ordering::SeqCst) {
@@ -412,11 +494,33 @@ impl Viewer {
         } else {
             &snap.status
         };
-        iv.label.setStringValue(&NSString::from_str(text));
-        iv.label
-            .setHidden(active && snap.ready && s.input_enabled.load(Ordering::SeqCst));
+        let hide_label = active && snap.ready && s.input_enabled.load(Ordering::SeqCst);
+        let text = text.to_owned();
+        let cursor = snap.cursor;
+        // An explicit open may be the only mouse action until the next click.
+        // Align once on a fresh, focused picture, never on background reconnect.
+        let align = snap.ready && iv.align_on_open.replace(false) && snap.local_cursor;
         drop(snap);
-        self.cursor(cursor_active && self.pointer().is_some());
+        if let Some(title) = title {
+            if iv.window.title().to_string() != title {
+                iv.window.setTitle(&NSString::from_str(&title));
+            }
+        }
+        if !hide_label && iv.label.stringValue().to_string() != text {
+            iv.label.setStringValue(&NSString::from_str(&text));
+        }
+        iv.label.setHidden(hide_label);
+        let position = if cursor_active && s.visible.load(Ordering::SeqCst) {
+            self.pointer(NSEvent::mouseLocation())
+        } else {
+            None
+        };
+        self.cursor(position.map(|_| cursor));
+        if let Some((x, y)) = position {
+            if align && self.focused() {
+                send(Message::Absolute { x, y });
+            }
+        }
     }
 }
 pub fn release_ui() {
@@ -450,7 +554,10 @@ pub fn open(mtm: MainThreadMarker) {
         .ok()
         .flatten()
         .unwrap_or_default();
-    if cfg.android_selected() { crate::android::open_viewer(mtm); return; }
+    if cfg.android_selected() {
+        crate::android::open_viewer(mtm);
+        return;
+    }
     if !cfg.permissions().screen {
         crate::menubar::show_alert(
             mtm,
@@ -481,6 +588,7 @@ pub fn open(mtm: MainThreadMarker) {
         let _: () = msg_send![&*app,activateIgnoringOtherApps:true];
     }
     w.makeKeyAndOrderFront(None);
+    viewer.ivars().align_on_open.set(true);
     if !w.styleMask().contains(NSWindowStyleMask::FullScreen) {
         w.toggleFullScreen(None);
     }
@@ -550,6 +658,7 @@ pub fn handle_event(kind: CGEventType, event: &CGEvent) -> Option<CallbackResult
                         let enabled = !s.input_enabled.load(Ordering::SeqCst)
                             && s.allow_input.load(Ordering::SeqCst);
                         s.input_enabled.store(enabled, Ordering::SeqCst);
+                        v.cursor(None);
                         send(Message::ReleaseAll);
                         st.1 = None;
                     } else {
@@ -560,13 +669,17 @@ pub fn handle_event(kind: CGEventType, event: &CGEvent) -> Option<CallbackResult
             });
             return CallbackResult::Drop;
         }
-        if !s.allow_input.load(Ordering::SeqCst)
-            || !s.input_enabled.load(Ordering::SeqCst)
-            || !{
-                let snap = s.snapshot.lock().unwrap();
-                snap.ready && snap.connected
-            }
-        {
+        let cursor = {
+            let snap = s.snapshot.lock().unwrap();
+            (snap.ready
+                && snap.connected
+                && s.visible.load(Ordering::SeqCst)
+                && s.allow_input.load(Ordering::SeqCst)
+                && s.input_enabled.load(Ordering::SeqCst))
+            .then_some(snap.cursor)
+        };
+        if cursor.is_none() {
+            v.cursor(None);
             return CallbackResult::Keep;
         }
         // Mission Control and Space-switch keyboard shortcuts stay on the Mac.
@@ -616,7 +729,14 @@ pub fn handle_event(kind: CGEventType, event: &CGEvent) -> Option<CallbackResult
                 CallbackResult::Drop
             }
             _ => {
-                let Some((x, y)) = v.pointer() else {
+                // A delayed tap must use this event's coordinates, not the
+                // latest pointer position (possibly past a click or drag).
+                let point = event.location();
+                let height = core_graphics::display::CGDisplay::main()
+                    .bounds()
+                    .size
+                    .height;
+                let Some((x, y)) = v.pointer(NSPoint::new(point.x, height - point.y)) else {
                     // A drag may end in the letterbox or titlebar. Its release
                     // must still reach Windows even though the pointer is outside.
                     let button = match kind {
@@ -631,10 +751,11 @@ pub fn handle_event(kind: CGEventType, event: &CGEvent) -> Option<CallbackResult
                             down: false,
                         }));
                     }
-                    v.cursor(false);
+                    v.cursor(None);
                     return CallbackResult::Keep;
                 };
-                v.cursor(true);
+                v.ivars().align_on_open.set(false);
+                v.cursor(cursor);
                 send(Message::Absolute { x, y });
                 match kind {
                     CGEventType::LeftMouseDown | CGEventType::LeftMouseUp => {
@@ -695,6 +816,20 @@ pub fn check_viewer() -> std::io::Result<()> {
         .ok_or_else(|| std::io::Error::other("AppKit requires main thread"))?;
     let _app = NSApplication::sharedApplication(mtm);
     let viewer = Viewer::create(mtm);
+    for shape in [
+        Cursor::Embedded,
+        Cursor::Arrow,
+        Cursor::Text,
+        Cursor::Hand,
+        Cursor::Crosshair,
+        Cursor::Horizontal,
+        Cursor::Vertical,
+        Cursor::Embedded,
+    ] {
+        viewer.cursor(Some(shape));
+        viewer.cursor(Some(shape));
+    }
+    viewer.cursor(None);
     let mut decoder = super::video::Decoder::default();
     let frame = decoder
         .decode(include_bytes!("../../tests/fixtures/desktop.h264"))

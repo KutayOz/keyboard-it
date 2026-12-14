@@ -8,10 +8,13 @@
 //! Usage:
 //!   cargo run -p mac-sender                  # connect to peer_host from config (real capture)
 //!   cargo run -p mac-sender -- <ip|host>     # set and save peer_host, then capture
+//!   cargo run -p mac-sender -- --viewer     # open the configured desktop on launch
 //!   cargo run -p mac-sender -- --devices    # open the device manager on launch
 //!   cargo run -p mac-sender -- --hello <ip>  # test: send a fixed 'hello'
 
 mod net;
+#[cfg(any(target_os = "macos", test))]
+mod desktop_queue;
 
 #[cfg(target_os = "macos")]
 mod autostart;
@@ -89,7 +92,8 @@ fn main() -> io::Result<()> {
     }
     let hello_mode = args.get(1).map(String::as_str) == Some("--hello");
     let open_devices = args.get(1).map(String::as_str) == Some("--devices");
-    let ip_arg = if open_devices {
+    let open_viewer = args.get(1).map(String::as_str) == Some("--viewer");
+    let ip_arg = if open_devices || open_viewer {
         None
     } else if hello_mode {
         args.get(2)
@@ -162,7 +166,7 @@ fn main() -> io::Result<()> {
                 return Ok(());
             }
         };
-        capture::run(cfg, open_devices)
+        capture::run(cfg, open_devices, open_viewer)
     }
     #[cfg(not(target_os = "macos"))]
     {

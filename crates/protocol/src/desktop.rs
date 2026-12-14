@@ -41,6 +41,20 @@ impl Display {
     }
 }
 
+/// Host-to-viewer hint. No peer-supplied cursor image, size or hotspot.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Cursor {
+    #[default]
+    Embedded = 0,
+    Arrow = 1,
+    Text = 2,
+    Hand = 3,
+    Crosshair = 4,
+    Horizontal = 5,
+    Vertical = 6,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Message {
     Capabilities(crate::capabilities::Capabilities),
@@ -49,6 +63,8 @@ pub enum Message {
         device_id: String,
     },
     Display(Display),
+    /// Only after authenticated local_cursor negotiation.
+    Cursor(Cursor),
     Active {
         visible: bool,
         clipboard: bool,
@@ -133,6 +149,7 @@ impl Message {
                 b.extend(y.to_be_bytes());
             }
             Self::ReleaseAll => b.push(5),
+            Self::Cursor(cursor) => b.extend([16, *cursor as u8]),
             Self::Video {
                 id,
                 total,
@@ -246,6 +263,16 @@ impl Message {
             15 if !p.is_empty() && p.len() <= 4096 && !p.contains(&0) => Self::TextInput(
                 String::from_utf8(p.to_vec()).map_err(|_| invalid("Invalid text input UTF-8"))?),
             5 if p.is_empty() => Self::ReleaseAll,
+            16 if p.len() == 1 => Self::Cursor(match p[0] {
+                0 => Cursor::Embedded,
+                1 => Cursor::Arrow,
+                2 => Cursor::Text,
+                3 => Cursor::Hand,
+                4 => Cursor::Crosshair,
+                5 => Cursor::Horizontal,
+                6 => Cursor::Vertical,
+                _ => return Err(invalid("invalid cursor")),
+            }),
             6 if p.len() > 17 && p[16] <= 1 => {
                 chunk_bounds(u32_at(8), u32_at(12), p.len() - 17, MAX_VIDEO)?;
                 Self::Video {
@@ -559,14 +586,16 @@ impl Reader {
 impl Writer {
     pub fn send(&mut self, msg: &Message) -> io::Result<()> {
         let plain = msg.encode()?;
-        let mut ct = vec![0; plain.len() + 16];
+        // TCP_NODELAY is on. Reserve the length up front so even a five-byte
+        // pointer record needs only one socket write, with no extra copy.
+        let mut packet = vec![0; 4 + plain.len() + 16];
         let len = self
             .crypto
             .lock()
             .unwrap()
-            .write_message(&plain, &mut ct)
+            .write_message(&plain, &mut packet[4..])
             .map_err(|e| invalid(format!("desktop encryption: {e}")))?;
-        crate::secure::write_frame(&mut self.stream, &ct[..len])
+        crate::secure::write_packet(&mut self.stream, &mut packet[..4 + len])
     }
 }
 pub fn shutdown(s: &TcpStream) {

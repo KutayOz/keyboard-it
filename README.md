@@ -365,3 +365,14 @@ host encodes only screen changes, keeps the picture alive through UAC prompts an
 switches, sends pongs and status between video chunks, and logs every session end. The wire
 protocol is unchanged; only the Windows app needs updating. See
 [Remote desktop](docs/remote-desktop.md).
+
+### 0.8.0 Native Mac cursor for Windows desktops
+
+Update both computers to let macOS draw standard Windows pointers between video frames.
+Custom cursors and older peers keep the pointer in the video. Existing pairings work
+with desktop protocol v2. The Mac combines consecutive unsent mouse positions, keeps
+input independent of video decoding and recovers from bad frames and short stalls.
+
+Windows now targets about 15 Mbps for automatic 1080p60, limits its TCP send buffer
+to 64 KiB and gives the encoder a fresh deadline after startup or a hidden session.
+See [Remote desktop](docs/remote-desktop.md).

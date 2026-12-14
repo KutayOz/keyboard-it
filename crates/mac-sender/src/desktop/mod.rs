@@ -3,6 +3,7 @@
 mod metrics;
 mod video;
 mod viewer;
+use crate::desktop_queue::DesktopQueue;
 use protocol::{
     config::Config,
     desktop::{self, Assembly, Channel, Message},
@@ -12,7 +13,7 @@ use std::{
     net::{SocketAddr, TcpStream, ToSocketAddrs},
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
-        mpsc, Arc, Mutex, OnceLock,
+        Arc, Mutex, OnceLock,
     },
     thread,
     time::{Duration, Instant},
@@ -27,6 +28,8 @@ pub struct Snapshot {
     pub epoch: u64,
     pub status: String,
     pub display: Option<desktop::Display>,
+    pub cursor: desktop::Cursor,
+    local_cursor: bool,
     pub connected: bool,
     pub ready: bool,
     pub received_clipboard: Option<(u64, String)>,
@@ -35,13 +38,13 @@ pub struct Shared {
     /// Serializes publication of a session/message against target changes.
     routing: Mutex<()>,
     generation: AtomicU64,
+    view_revision: AtomicU64,
     pub snapshot: Mutex<Snapshot>,
-    pub frame: Mutex<Option<video::Frame>>,
+    frame: Mutex<Option<video::Sample>>,
     pub metrics: Mutex<metrics::Metrics>,
     pub stats_visible: AtomicBool,
     pub settings: Mutex<protocol::stream::StreamSettings>,
-    outgoing: Mutex<Option<mpsc::SyncSender<Message>>>,
-    bulk: Mutex<Option<mpsc::SyncSender<Message>>>,
+    outgoing: Mutex<Option<Arc<DesktopQueue>>>,
     socket: Mutex<Option<TcpStream>>,
     pub visible: AtomicBool,
     pub viewer_armed: AtomicBool,
@@ -72,22 +75,18 @@ impl Shared {
         {
             return true;
         }
-        let queue = if matches!(msg, Message::Clipboard { .. }) {
-            &self.bulk
-        } else {
-            &self.outgoing
-        };
-        queue
+        self.outgoing
             .lock()
             .unwrap()
             .as_ref()
-            .is_none_or(|tx| tx.try_send(msg).is_ok())
+            .is_none_or(|queue| queue.push(msg))
     }
     fn new(cfg: &Config) -> Self {
         let permissions = cfg.permissions();
         Self {
             routing: Mutex::new(()),
             generation: AtomicU64::new(0),
+            view_revision: AtomicU64::new(0),
             snapshot: Mutex::new(Snapshot {
                 status: "Cihaz bağlantısı hazırlanıyor…".into(),
                 ..Default::default()
@@ -97,7 +96,6 @@ impl Shared {
             settings: Mutex::new(cfg.stream.normalized()),
             stats_visible: AtomicBool::new(cfg.show_stream_stats),
             outgoing: Mutex::new(None),
-            bulk: Mutex::new(None),
             socket: Mutex::new(None),
             visible: AtomicBool::new(false),
             viewer_armed: AtomicBool::new(false),
@@ -141,6 +139,11 @@ impl Shared {
         })
     }
 
+    fn view_is_current(&self, revision: u64) -> bool {
+        self.visible.load(Ordering::SeqCst)
+            && self.view_revision.load(Ordering::SeqCst) == revision
+    }
+
     fn current_generation(&self, generation: u64) -> io::Result<std::sync::MutexGuard<'_, ()>> {
         let guard = self.routing.lock().unwrap();
         if self.generation.load(Ordering::SeqCst) != generation {
@@ -152,11 +155,11 @@ impl Shared {
     pub(crate) fn invalidate_target(&self) {
         let _route = self.routing.lock().unwrap();
         self.generation.fetch_add(1, Ordering::SeqCst);
+        self.view_revision.fetch_add(1, Ordering::SeqCst);
         self.visible.store(false, Ordering::SeqCst);
         self.viewer_armed.store(false, Ordering::SeqCst);
         self.input_enabled.store(false, Ordering::SeqCst);
         self.outgoing.lock().unwrap().take();
-        self.bulk.lock().unwrap().take();
         if let Some(socket) = self.socket.lock().unwrap().take() {
             desktop::shutdown(&socket);
         }
@@ -164,8 +167,10 @@ impl Shared {
         let mut snap = self.snapshot.lock().unwrap();
         snap.epoch += 1;
         snap.connected = false;
+        snap.local_cursor = false;
         snap.ready = false;
         snap.display = None;
+        snap.cursor = desktop::Cursor::Embedded;
         snap.device_name.clear();
         snap.received_clipboard = None;
         snap.status = "Cihaz değiştiriliyor…".into();
@@ -197,10 +202,16 @@ pub fn prepare_target_change() {
     crate::capture::CONFIG_DIRTY.store(true, Ordering::SeqCst);
 }
 pub fn disconnect() {
+    shared().view_revision.fetch_add(1, Ordering::SeqCst);
     if let Some(s) = shared().socket.lock().unwrap().as_ref() {
         desktop::shutdown(s);
     }
-    shared().snapshot.lock().unwrap().ready = false;
+    shared().frame.lock().unwrap().take();
+    let mut snap = shared().snapshot.lock().unwrap();
+    snap.ready = false;
+    snap.connected = false;
+    snap.local_cursor = false;
+    snap.cursor = desktop::Cursor::Embedded;
 }
 /// Takes the `active` lock, then the routing lock: never call it while holding
 /// the routing lock or the snapshot.
@@ -215,10 +226,13 @@ pub fn set_visible(visible: bool) {
     let visible =
         visible && s.allow_screen.load(Ordering::SeqCst) && s.viewer_armed.load(Ordering::SeqCst);
     if s.visible.swap(visible, Ordering::SeqCst) != visible {
+        s.view_revision.fetch_add(1, Ordering::SeqCst);
         if !visible {
             send(Message::ReleaseAll);
             s.frame.lock().unwrap().take();
-            s.snapshot.lock().unwrap().ready = false;
+            let mut snap = s.snapshot.lock().unwrap();
+            snap.ready = false;
+            snap.cursor = desktop::Cursor::Embedded;
         }
         send(Message::Active {
             visible,
@@ -367,7 +381,6 @@ pub fn start() {
                 .unwrap_or_else(|| "Yeniden bağlanılıyor…".into());
         }
         s.outgoing.lock().unwrap().take();
-        s.bulk.lock().unwrap().take();
         s.socket.lock().unwrap().take();
         s.frame.lock().unwrap().take();
         thread::sleep(Duration::from_millis(500));
@@ -375,6 +388,9 @@ pub fn start() {
 }
 fn connect(cfg: &Config) -> io::Result<(Channel, String, String, u16)> {
     let key = protocol::secure::psk_from_config_or_env(cfg)?;
+    let mut capabilities =
+        protocol::capabilities::Capabilities::controller(protocol::devices::Platform::Macos);
+    capabilities.local_cursor = cfg.permissions().screen && cfg.permissions().input;
     let candidates = connection_candidates(cfg, &crate::discovery::peers())?;
     let mut last = io::Error::other("PC aynı ağda görünmüyor");
     for (host, port) in candidates {
@@ -393,9 +409,10 @@ fn connect(cfg: &Config) -> io::Result<(Channel, String, String, u16)> {
         };
         for addr in addresses {
             match TcpStream::connect_timeout(&addr, Duration::from_millis(750)).and_then(|stream| {
+                // Apply backpressure to the coalescing queue on a congested LAN.
+                socket2::SockRef::from(&stream).set_send_buffer_size(64 * 1024)?;
                 *shared().socket.lock().unwrap() = Some(stream.try_clone()?);
-                Channel::connect_with_capabilities(stream, &key, &cfg.device_id,
-                    &protocol::capabilities::Capabilities::controller(protocol::devices::Platform::Macos)).map_err(|e| {
+                Channel::connect_with_capabilities(stream, &key, &cfg.device_id, &capabilities).map_err(|e| {
                     if e.kind() == io::ErrorKind::UnexpectedEof || e.to_string().contains("version mismatch") {
                         io::Error::other(format!("Windows uygulamasının da 0.5.0 olduğundan emin olun; eski sürümde yalnız klavye/fare modunu kullanın ({e})"))
                     } else { e }
@@ -435,15 +452,16 @@ fn session(channel: Channel, cfg: &Config, generation: u64) -> io::Result<()> {
     if !negotiated.input {
         shared().input_enabled.store(false, Ordering::SeqCst);
     }
-    let (bulk_tx, bulk_rx) = mpsc::sync_channel::<Message>(32);
-    *shared().bulk.lock().unwrap() = Some(bulk_tx);
-    let (tx, rx) = mpsc::sync_channel::<Message>(256);
-    *shared().outgoing.lock().unwrap() = Some(tx);
+    let queue = Arc::new(DesktopQueue::default());
+    *shared().outgoing.lock().unwrap() = Some(queue.clone());
     *shared().socket.lock().unwrap() = Some(shutdown.try_clone()?);
     {
         let mut snap = shared().snapshot.lock().unwrap();
         snap.epoch += 1;
         snap.connected = true;
+        snap.local_cursor = negotiated.local_cursor;
+        snap.display = None;
+        snap.cursor = desktop::Cursor::Embedded;
         snap.device_name = cfg
             .active_device()
             .map(|d| d.name.clone())
@@ -465,6 +483,7 @@ fn session(channel: Channel, cfg: &Config, generation: u64) -> io::Result<()> {
     let settings = cfg.stream.normalized();
     *shared().settings.lock().unwrap() = settings;
     let running = Arc::new(AtomicBool::new(true));
+    metrics::diagnostics(negotiated.local_cursor, running.clone());
     let alive = running.clone();
     let target = cfg.session_target();
     let writer_thread = thread::spawn(move || {
@@ -500,15 +519,8 @@ fn session(channel: Channel, cfg: &Config, generation: u64) -> io::Result<()> {
                 }
             }
             // Input and ReleaseAll preempt bulk clipboard fragments.
-            let next = rx.try_recv().ok().or_else(|| bulk_rx.try_recv().ok());
-            if let Some(msg) = next {
+            if let Some(msg) = queue.next(Duration::from_millis(50)) {
                 result = writer.send(&msg);
-            } else {
-                match rx.recv_timeout(Duration::from_millis(5)) {
-                    Ok(msg) => result = writer.send(&msg),
-                    Err(mpsc::RecvTimeoutError::Timeout) => {}
-                    Err(_) => break,
-                }
             }
         }
         desktop::shutdown(&shutdown);
@@ -516,23 +528,37 @@ fn session(channel: Channel, cfg: &Config, generation: u64) -> io::Result<()> {
     });
     let result = (|| -> io::Result<()> {
         let mut video_assembly = Assembly::default();
+        let mut frame_revision = 0;
         let mut clip_assembly = Assembly::default();
         let mut decoder = video::RecoveringDecoder::default();
         let mut resync_pending = false;
         loop {
             let msg = reader.recv()?;
-            let route = shared().current_generation(generation)?;
+            let mut route = shared().current_generation(generation)?;
             match msg {
                 Message::Heartbeat => {}
                 Message::Pong(id) => shared().metrics.lock().unwrap().pong(id),
                 Message::Stats(stats) => shared().metrics.lock().unwrap().host(stats),
+                Message::Cursor(cursor) if negotiated.local_cursor => {
+                    if shared().visible.load(Ordering::SeqCst) {
+                        shared().snapshot.lock().unwrap().cursor = cursor;
+                    }
+                }
                 Message::Display(d) => {
-                    shared().frame.lock().unwrap().take();
+                    shared().view_revision.fetch_add(1, Ordering::SeqCst);
+                    let old = shared().frame.lock().unwrap().take();
+                    {
+                        let mut snap = shared().snapshot.lock().unwrap();
+                        snap.display = Some(d);
+                        snap.cursor = desktop::Cursor::Embedded;
+                        snap.ready = false;
+                    }
+                    // Invalidating a VideoToolbox session can itself block.
+                    drop(route);
+                    drop(old);
                     decoder.reset();
                     video_assembly.clear();
-                    let mut snap = shared().snapshot.lock().unwrap();
-                    snap.display = Some(d);
-                    snap.ready = false;
+                    route = shared().current_generation(generation)?;
                 }
                 Message::Status(text) => {
                     if text.contains("durakladı") || text.contains("kullanılamıyor") {
@@ -547,14 +573,26 @@ fn session(channel: Channel, cfg: &Config, generation: u64) -> io::Result<()> {
                     data,
                     ..
                 } => {
+                    if offset == 0 {
+                        frame_revision = shared().view_revision.load(Ordering::SeqCst);
+                    }
                     if let Some(data) =
                         video_assembly.push(id, total, offset, &data, desktop::MAX_VIDEO)?
                     {
-                        if shared().visible.load(Ordering::SeqCst) {
+                        let revision = frame_revision;
+                        if shared().view_is_current(revision) {
+                            // The event tap needs the routing lock to enqueue a
+                            // move. Never make it wait on synchronous VideoToolbox.
+                            drop(route);
                             let started = Instant::now();
+                            let decoded = decoder.decode(&data);
+                            route = shared().current_generation(generation)?;
+                            if !shared().view_is_current(revision) {
+                                continue;
+                            }
                             // The last good picture stays up while the host
                             // sends a keyframe to restart from.
-                            match decoder.decode(&data).map_err(io::Error::other)? {
+                            match decoded.map_err(io::Error::other)? {
                                 video::Decoded::Frame(frame) => {
                                     let replaced =
                                         shared().frame.lock().unwrap().replace(frame).is_some();
@@ -670,9 +708,7 @@ mod switching_tests {
             .set_read_timeout(Some(Duration::from_secs(2)))
             .unwrap();
         *s.socket.lock().unwrap() = Some(client);
-        let (tx, _rx) = mpsc::sync_channel(4);
-        *s.outgoing.lock().unwrap() = Some(tx.clone());
-        *s.bulk.lock().unwrap() = Some(tx);
+        *s.outgoing.lock().unwrap() = Some(Arc::new(DesktopQueue::default()));
         s.visible.store(true, Ordering::SeqCst);
         s.viewer_armed.store(true, Ordering::SeqCst);
         {
@@ -684,7 +720,6 @@ mod switching_tests {
         s.invalidate_target();
         assert!(matches!(server.read(&mut [0]), Ok(0)));
         assert!(s.outgoing.lock().unwrap().is_none());
-        assert!(s.bulk.lock().unwrap().is_none());
         assert!(!s.visible.load(Ordering::SeqCst));
         assert!(!s.viewer_armed.load(Ordering::SeqCst));
         assert!(!s.input_enabled.load(Ordering::SeqCst));
@@ -708,11 +743,26 @@ mod switching_tests {
     }
 
     #[test]
+    fn a_delayed_frame_cannot_rearm_input_after_hide_and_reveal() {
+        let s = Shared::new(&Config::default());
+        s.visible.store(true, Ordering::SeqCst);
+        let revision = s.view_revision.load(Ordering::SeqCst);
+        assert!(s.view_is_current(revision));
+        s.visible.store(false, Ordering::SeqCst);
+        assert!(!s.view_is_current(revision));
+        s.view_revision.fetch_add(2, Ordering::SeqCst);
+        s.visible.store(true, Ordering::SeqCst);
+        assert!(!s.view_is_current(revision));
+        assert!(s.view_is_current(revision + 2));
+        s.invalidate_target();
+        assert!(!s.view_is_current(revision + 2));
+    }
+
+    #[test]
     fn permissions_block_input_and_clipboard_but_still_allow_release_all() {
         let s = Shared::new(&Config::default());
-        let (tx, rx) = mpsc::sync_channel(4);
-        *s.outgoing.lock().unwrap() = Some(tx.clone());
-        *s.bulk.lock().unwrap() = Some(tx);
+        let queue = Arc::new(DesktopQueue::default());
+        *s.outgoing.lock().unwrap() = Some(queue.clone());
         s.allow_input.store(false, Ordering::SeqCst);
         s.allow_clipboard.store(false, Ordering::SeqCst);
         assert!(s.enqueue(Message::Absolute { x: 1, y: 2 }));
@@ -726,37 +776,37 @@ mod switching_tests {
             offset: 0,
             data: vec![1]
         }));
-        assert!(rx.try_recv().is_err());
+        assert!(queue.next(Duration::ZERO).is_none());
         assert!(s.enqueue(Message::ReleaseAll));
-        assert!(matches!(rx.try_recv().unwrap(), Message::ReleaseAll));
+        assert_eq!(queue.next(Duration::ZERO), Some(Message::ReleaseAll));
     }
 
     #[test]
     fn keyframe_requests_toggle_active_only_while_visible_and_are_rate_limited() {
         let s = Shared::new(&Config::default());
-        let (tx, rx) = mpsc::sync_channel(8);
-        *s.outgoing.lock().unwrap() = Some(tx);
+        let queue = Arc::new(DesktopQueue::default());
+        *s.outgoing.lock().unwrap() = Some(queue.clone());
         let t = Instant::now();
         assert!(s.request_keyframe(t));
         assert!(
-            rx.try_recv().is_err(),
+            queue.next(Duration::ZERO).is_none(),
             "a hidden viewer must stay hidden on the host"
         );
         s.visible.store(true, Ordering::SeqCst);
         assert!(s.request_keyframe(t));
         assert!(matches!(
-            rx.try_recv().unwrap(),
+            queue.next(Duration::ZERO).unwrap(),
             Message::Active { visible: false, .. }
         ));
         assert!(matches!(
-            rx.try_recv().unwrap(),
+            queue.next(Duration::ZERO).unwrap(),
             Message::Active { visible: true, .. }
         ));
         assert!(s.request_keyframe(t + KEYFRAME_RETRY / 2));
-        assert!(rx.try_recv().is_err());
+        assert!(queue.next(Duration::ZERO).is_none());
         assert!(s.request_keyframe(t + KEYFRAME_RETRY));
         assert!(matches!(
-            rx.try_recv().unwrap(),
+            queue.next(Duration::ZERO).unwrap(),
             Message::Active { visible: false, .. }
         ));
     }
@@ -764,8 +814,9 @@ mod switching_tests {
     #[test]
     fn a_full_queue_reports_overflow_so_the_session_restarts() {
         let s = Shared::new(&Config::default());
-        let (tx, _rx) = mpsc::sync_channel(1);
-        *s.outgoing.lock().unwrap() = Some(tx);
+        let queue = Arc::new(DesktopQueue::default());
+        while queue.push(Message::ReleaseAll) {}
+        *s.outgoing.lock().unwrap() = Some(queue);
         s.visible.store(true, Ordering::SeqCst);
         assert!(!s.request_keyframe(Instant::now()));
     }

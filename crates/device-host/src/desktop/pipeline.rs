@@ -120,6 +120,9 @@ impl Pipeline {
     /// Next output starts a fresh decodable stream: used on reveal, after the
     /// outbox discarded frames and after capture recovery.
     pub fn resync(&mut self) {
+        // On reveal the old picture may have spent seconds in a deliberately
+        // suspended pipeline. Give the new keyframe its own output deadline.
+        self.pending = None;
         self.encoder.force_keyframe();
         self.gate.request(Instant::now());
         self.cadence.changed();
@@ -138,11 +141,20 @@ impl Pipeline {
         std::mem::take(&mut self.counters.skipped)
             .saturating_add(std::mem::take(&mut self.encoder.skipped))
     }
+    pub fn cursor(&self) -> protocol::desktop::Cursor {
+        self.capture.cursor
+    }
     /// can_send=false while a frame is still on the wire: nothing new is encoded,
     /// so a slow link lowers the frame rate instead of growing the latency.
-    pub fn tick(&mut self, can_send: bool, now: Instant) -> Result<Vec<Vec<u8>>, Failure> {
+    pub fn tick(
+        &mut self,
+        can_send: bool,
+        local_cursor: bool,
+        now: Instant,
+    ) -> Result<Vec<Vec<u8>>, Failure> {
         let started = Instant::now();
-        if self.capture_step(now)? {
+        let changed = self.capture_step(now)?;
+        if self.capture.update_cursor(local_cursor && !self.reopen.lost()) || changed {
             self.cadence.changed();
         }
         self.counters.ticks += 1;
@@ -157,7 +169,9 @@ impl Pipeline {
             self.counters.attempts += 1;
             let (frames, offered) = self.encode(now).map_err(Failure::Encoder)?;
             if offered {
-                self.pending.get_or_insert(now);
+                // The loop timestamp can predate slow capture or driver setup.
+                // Start the watchdog only once the encoder has had a picture.
+                self.pending.get_or_insert_with(Instant::now);
             }
             self.counters.encode_us += started.elapsed().as_micros() as u64;
             frames
@@ -222,5 +236,28 @@ impl Pipeline {
                 Ok(false)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "needs an interactive Windows desktop"]
+    fn slow_setup_and_hidden_time_do_not_expire_the_output_watchdog() {
+        let _desktop = super::super::probe::exclusive();
+        let _runtime = Encoder::initialize().unwrap();
+        let mut pipeline = Pipeline::build(StreamSettings::default(), &Policy::default()).unwrap();
+        let before_setup = Instant::now() - STALL - Duration::from_secs(1);
+        pipeline
+            .tick(true, false, before_setup)
+            .unwrap_or_else(|error| panic!("{error}"));
+        assert!(!pipeline.stalled(Instant::now()), "first frame was just offered");
+        // A real missing output still trips the watchdog while visible.
+        pipeline.pending = Some(before_setup);
+        assert!(pipeline.stalled(Instant::now()));
+        pipeline.resync();
+        assert!(!pipeline.stalled(Instant::now()), "old deadline survived reveal");
     }
 }

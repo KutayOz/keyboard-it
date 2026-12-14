@@ -169,6 +169,7 @@ fn host_capabilities() -> Capabilities {
         let input = crate::inject::capabilities();
         caps.receive_input = input.receive_input;
         caps.text_input = input.text_input;
+        caps.local_cursor = input.receive_input;
         caps
     }
     #[cfg(not(windows))]

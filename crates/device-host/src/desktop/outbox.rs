@@ -12,6 +12,10 @@ use std::{
 };
 
 const CONTROL_LIMIT: usize = 256;
+// idle() only observes writes handed to TCP. A growing kernel queue can
+// therefore hide a stalled link for many frames. Allow about two average
+// 1080p60 frames before the writer applies backpressure to capture.
+const SEND_BUFFER: usize = 64 * 1024;
 /// Encoded frames are never dropped mid-stream by the capture loop: it stops
 /// encoding while a frame is still on the wire. Only an async encoder's few
 /// in-flight outputs can queue behind it.
@@ -51,6 +55,7 @@ pub struct Outbox {
 }
 impl Outbox {
     pub fn start(writer: Writer, socket: TcpStream, heartbeat: Duration) -> io::Result<Self> {
+        socket2::SockRef::from(&socket).set_send_buffer_size(SEND_BUFFER)?;
         let shared = Arc::new(Shared {
             state: Mutex::new(State::default()),
             wake: Condvar::new(),
@@ -231,9 +236,6 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let host = thread::spawn(move || {
             let socket = listener.accept().unwrap().0;
-            socket2::SockRef::from(&socket)
-                .set_send_buffer_size(32 * 1024)
-                .unwrap();
             Channel::connect(socket, &[5; 32], "pc", false).unwrap()
         });
         let client =

@@ -37,6 +37,7 @@ struct Activity {
     owner: u64,
     display: Option<Display>,
     ready: bool,
+    local_cursor: bool,
     settings: StreamSettings,
 }
 type ClipboardRecord = (u64, Message);
@@ -62,6 +63,7 @@ pub fn run(
         owner,
         display: None,
         ready: false,
+        local_cursor: false,
         settings: Default::default(),
     }));
     let alive = Arc::new(AtomicBool::new(true));
@@ -127,6 +129,7 @@ fn control(
                     a.settings = settings;
                     a.epoch += 1;
                     a.ready = false;
+                    a.local_cursor = false;
                     crate::inject::release(a.owner);
                 }
             }
@@ -139,11 +142,15 @@ fn control(
                 if !visible {
                     crate::inject::release(a.owner);
                     a.ready = false;
+                    a.local_cursor = false;
                 }
                 a.visible = visible;
                 a.clipboard = clipboard;
             }
-            Message::ReleaseAll => crate::inject::release(a.owner),
+            Message::ReleaseAll => {
+                a.local_cursor = false;
+                crate::inject::release(a.owner);
+            }
             Message::Input(ev) if a.visible && a.ready && negotiated.input => {
                 if !lease
                     .dispatch(|| crate::inject::event(a.owner, ev))
@@ -169,6 +176,9 @@ fn control(
                     {
                         break "pointer access revoked".into();
                     }
+                    // View-only sessions and the physical PC keep the Windows
+                    // pointer until the viewer actually takes pointer control.
+                    a.local_cursor = negotiated.local_cursor;
                 }
             }
             msg @ Message::Clipboard { .. } if a.visible && a.ready && a.clipboard => {
@@ -209,6 +219,7 @@ fn stream(
     let mut retry = Instant::now();
     let mut hidden_since = None;
     let mut announced = false;
+    let mut cursor = desktop::Cursor::Embedded;
     let mut sent_in_epoch = false;
     let mut pacer = FramePacer::new(StreamSettings::default(), Instant::now());
     let mut rates = Rates::new(Instant::now());
@@ -219,11 +230,11 @@ fn stream(
         if let Some(c) = &clipboard {
             c.pump();
         }
-        let (visible, share, now_epoch, settings) = {
+        let (visible, share, now_epoch, settings, local_cursor) = {
             let a = activity.lock().unwrap();
-            (a.visible, a.clipboard, a.epoch, a.settings)
+            (a.visible, a.clipboard, a.epoch, a.settings, a.local_cursor)
         };
-        let now = Instant::now();
+        let mut now = Instant::now();
         if epoch != now_epoch {
             epoch = now_epoch;
             assembly.clear();
@@ -256,6 +267,9 @@ fn stream(
             match Pipeline::build(settings, &policy) {
                 Ok(p) => {
                     crate::diag::plog!("desktop pipeline: {}", p.describe());
+                    // Cold Quick Sync initialization can outlast the entire
+                    // stall timeout. It is neither frame time nor send time.
+                    now = Instant::now();
                     pacer = FramePacer::new(
                         StreamSettings {
                             fps: p.fps(),
@@ -269,7 +283,7 @@ fn stream(
                 }
                 Err(e) => {
                     crate::diag::plog!("desktop pipeline unavailable: {e}");
-                    retry = now + policy.retry_delay();
+                    retry = Instant::now() + policy.retry_delay();
                     outbox.send(Message::Status(format!(
                         "Windows ekranı kullanılamıyor. Kilidi veya ekran bağlantısını kontrol edin. ({})",
                         e.code()
@@ -281,14 +295,19 @@ fn stream(
         if let Some(p) = pipeline.as_mut() {
             if !announced {
                 outbox.announce(Message::Display(p.display.clone()))?;
+                cursor = desktop::Cursor::Embedded;
                 outbox.send(Message::Status(p.status()))?;
                 activity.lock().unwrap().display = Some(p.display.clone());
                 announced = true;
             }
             let was_healthy = p.healthy();
-            match p.tick(outbox.idle(), now) {
+            match p.tick(outbox.idle(), local_cursor, now) {
                 Ok(_) if p.stalled(now) => failed = Some(Failure::Stalled),
                 Ok(frames) => {
+                    if cursor != p.cursor() {
+                        cursor = p.cursor();
+                        outbox.send(Message::Cursor(cursor))?;
+                    }
                     for data in frames {
                         frame_id += 1;
                         rates.frame(data.len());
@@ -574,6 +593,73 @@ mod tests {
             .map(|w| w[1].0 - w[0].0)
             .max()
             .unwrap_or_default()
+    }
+
+    /// Exercise the full authenticated transition with a dummy input backend.
+    /// inject::absolute is a no-op in test builds, so this never moves the mouse.
+    #[test]
+    #[ignore = "needs an interactive Windows desktop with a separate standard pointer"]
+    fn negotiated_cursor_starts_on_motion_and_stops_on_release() {
+        use protocol::desktop::Cursor;
+        struct TestInput;
+        impl crate::input::InputBackend for TestInput {
+            fn platform(&self) -> Platform {
+                Platform::Windows
+            }
+            fn event(&mut self, _: protocol::InputEvent) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let _desktop = super::super::probe::exclusive();
+        let _guard = crate::inject::TEST_CONTROLLER.lock().unwrap();
+        crate::inject::set_backend(Box::new(TestInput)).unwrap();
+        let access = AccessStore::in_memory("");
+        let psk = protocol::secure::psk_from_secret(&access.grant("Mac", "mac-id").unwrap());
+        let cfg = Config {
+            device_id: "pc".into(),
+            desktop_port: 0,
+            ..Default::default()
+        };
+        let host = super::super::start_with_access(&cfg, access, Arc::new(|_| {})).unwrap();
+        let mut caps = Capabilities::controller(Platform::Macos);
+        caps.local_cursor = true;
+        let (mut c, _) = Channel::connect_with_capabilities(
+            TcpStream::connect(("127.0.0.1", host.port)).unwrap(),
+            &psk,
+            "mac-id",
+            &caps,
+        )
+        .unwrap();
+        assert!(c.negotiated.local_cursor);
+        c.writer.send(&Message::Active { visible: true, clipboard: false }).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(4);
+        loop {
+            assert!(Instant::now() < deadline, "no initial picture");
+            match c.reader.recv().unwrap() {
+                Message::Cursor(_) => panic!("cursor changed before input"),
+                Message::Video { .. } => break,
+                _ => {}
+            }
+        }
+        for (msg, local) in [
+            (Message::Absolute { x: 100, y: 200 }, true),
+            (Message::ReleaseAll, false),
+        ] {
+            let start = Instant::now();
+            c.writer.send(&msg).unwrap();
+            loop {
+                assert!(start.elapsed() < Duration::from_secs(2), "missing cursor change");
+                if let Message::Cursor(cursor) = c.reader.recv().unwrap() {
+                    eprintln!("cursor {cursor:?} after {:?}", start.elapsed());
+                    assert_eq!(cursor != Cursor::Embedded, local);
+                    break;
+                }
+            }
+        }
+        protocol::desktop::shutdown(&c.shutdown);
+        drop(host);
+        crate::inject::disconnect();
+        crate::inject::set_backend(Box::new(crate::input::DryRun)).unwrap();
     }
 
     /// Older Mac viewers disconnect after 3 s without a picture (newer ones block

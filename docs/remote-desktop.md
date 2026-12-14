@@ -35,7 +35,7 @@ clipboard actions, and each newly approved controller has its own revocable key.
 0.5.0 peers retain their original handshake. The macOS/Linux console adapters currently
 support input only; see [Universal device support](universal-devices.md).
 
-## Picture quality and performance (0.5.0)
+## Picture quality and performance
 
 Both applications must be updated to 0.5.0 for desktop protocol v2. Saved pairing keys
 are preserved. Older receivers still support **Yalnız klavye/fare modu**.
@@ -55,6 +55,14 @@ FPS. In particular, sending 120 FPS to a 60 Hz display cannot show 120 distinct 
 Unsupported encoder FPS fall back to 60/30 before reducing resolution. The connection
 status reports effective dimensions, effective encoder FPS, target bitrate and processing path.
 
+In 0.8.0, automatic 1080p60 targets about 15 Mbps. Windows limits its TCP send
+buffer to 64 KiB. The fixed 20 and 40 Mbps profiles retain their configured rates.
+When you open a focused viewer with input enabled and the pointer inside the video,
+the Mac aligns it once on the first fresh picture. Otherwise it waits for a move.
+After Windows acknowledges a standard shape, the Mac draws the pointer locally.
+The Windows host continues to composite custom shapes and the cursor for older
+or view-only clients. A focus change or release returns control to Windows.
+
 **Performans bilgilerini göster** displays measured decode/presentation-submission rates,
 bitrate, decode CPU duration and application ping/pong RTT. **Performans ölçümlerini kaydet…**
 saves up to 300 one-second samples as CSV using a native save dialog. Samples stay in memory;
@@ -69,6 +77,12 @@ repeat at 1440p60/40 Mbps and native 60/120, and record Windows GPU/driver, both
 refresh rates, network type, effective encoder path and resolution. A high-speed external
 camera measuring a physical input and resulting display change is required for true
 input-to-visible-response latency. Results on the user's physical PC are not yet measured.
+
+To inspect a local Mac build, launch it with `--viewer` to open the configured
+desktop on startup. Normal launches stay in the menu bar. The optional environment
+variable `KEYBOARD_IT_STREAM_DIAGNOSTICS=1` prints authenticated cursor negotiation
+and up to three minutes of active performance samples per session to stderr.
+Each line prefixes the CSV fields with the applied AppKit cursor mode.
 
 ## Implementation
 
@@ -96,12 +110,14 @@ input-to-visible-response latency. Results on the user's physical PC are not yet
   discarded async transform (never shut down) kept its threads and ~90 MB for the life of the
   receiver. Encoders are now released with `IMFShutdown`/`ShutdownObject`. Media Foundation
   stays started for the process, so a reconnect does not repeat the cold encoder enumeration.
-- Encoding follows screen changes: a change (picture or pointer) is encoded, followed by a
+- Encoding follows screen changes: a change (picture or embedded pointer) is encoded, followed by a
   quarter second of refinement frames; an unchanged screen is refreshed every 500 ms, well
   inside the Mac's three-second frozen-picture watchdog. Keyframes are requested on start,
   reveal, capture recovery and after discarded frames instead of every second; output is
   dropped until the keyframe arrives, the request is repeated every second, and a pipeline
   whose submitted pictures yield no usable output for two seconds is rebuilt.
+  The deadline begins when the encoder receives a picture and resets on resync.
+  Initialization and time spent hidden do not count toward a stall.
 - One capture/encoder pipeline is reused for the session. It survives hiding the viewer for
   15 seconds (Space switches), and desktop-duplication loss (UAC, lock screen, mode switches)
   is recovered on the same device with up to 1 s backoff while the last picture keeps being
@@ -118,7 +134,10 @@ input-to-visible-response latency. Results on the user's physical PC are not yet
   Encoded reference frames are decoded in order; only already decoded images are replaced
   in the latest-frame slot. There is no unbounded video queue.
 - VideoToolbox produces retained immutable pixel buffers off the main thread. AppKit presents
-  samples immediately through AVSampleBufferDisplayLayer. On macOS 14+, NSView's display link
+  ready samples through AVSampleBufferDisplayLayer. The worker prepares them
+  without holding the input routing lock. A change of target, display or visibility
+  invalidates pending frames. The latest decoded sample replaces any waiting for
+  the next display refresh. On macOS 14+, NSView's display link
   follows the current display with a preferred rate up to 120 Hz. Older systems use a 120 Hz
   timer in common run-loop modes, including during dragging/menu tracking. All windows,
   focus, Spaces and cursor visibility changes stay on the main thread.
@@ -126,6 +145,12 @@ input-to-visible-response latency. Results on the user's physical PC are not yet
   for letterboxing and the Windows primary display's position inside the virtual desktop.
   Mouse-up outside the image still releases its Windows button. Menu bar/Dock overlays retain
   local pointer access. Legacy and desktop connections share one generation-based input owner.
+- Desktop v2 uses optional capability bit 8 (0x0100) for local cursors. Only
+  authenticated peers with negotiated screen and input support may switch modes.
+  Tag 16 carries one byte for embedded (0), arrow (1), text (2), hand (3),
+  crosshair (4), horizontal resize (5) or vertical resize (6). The Mac coalesces
+  adjacent unsent absolute positions and keeps button, key, scroll and release
+  boundaries. Each encrypted record and length prefix share one write.
 - Heartbeats are sent after one idle second; reads/writes time out after five seconds. If no
   new picture arrives for three seconds while viewing, the Mac releases input, keeps the last
   picture and asks for a keyframe. There is no keyframe record: a hidden → visible `Active`
@@ -179,7 +204,9 @@ interleaving, Display as a frame barrier, bounded overflow, idle heartbeat, writ
 encode cadence, keyframe gate retries, capture-reopen backoff and fallback policy run on every
 platform.
 
-Two Windows tests need an interactive desktop and a hardware encoder, so CI skips them:
+Five Windows tests require an interactive desktop and are skipped in CI. The hardware
+encoder test requires a compatible GPU. The cursor negotiation test requires a standard
+pointer that DXGI reports separately from the image. Run them on Windows with
 
 ```sh
 cargo test -p device-host --lib --locked -- --ignored

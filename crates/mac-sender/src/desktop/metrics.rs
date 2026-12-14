@@ -20,6 +20,7 @@ pub struct Metrics {
     rtt_us: Option<u64>,
     rows: VecDeque<String>,
     pub summary: String,
+    pub cursor: Option<protocol::desktop::Cursor>,
 }
 impl Default for Metrics {
     fn default() -> Self {
@@ -37,6 +38,7 @@ impl Default for Metrics {
             rtt_us: None,
             rows: VecDeque::new(),
             summary: String::new(),
+            cursor: None,
         }
     }
 }
@@ -114,6 +116,39 @@ impl Metrics {
         }
         output
     }
+}
+
+/// Opt-in, bounded diagnostics. Never perform terminal I/O in the event tap,
+/// on the main run loop, or while holding one of the session locks.
+pub(super) fn diagnostics(
+    local_cursor: bool,
+    running: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) {
+    use std::sync::atomic::Ordering;
+    if std::env::var("KEYBOARD_IT_STREAM_DIAGNOSTICS").as_deref() != Ok("1") {
+        return;
+    }
+    std::thread::spawn(move || {
+        eprintln!(
+            "Authenticated desktop v{} local_cursor={local_cursor}",
+            protocol::desktop::VERSION
+        );
+        let mut last = String::new();
+        for _ in 0..180 {
+            std::thread::sleep(Duration::from_secs(1));
+            if !running.load(Ordering::SeqCst) {
+                break;
+            }
+            let (row, cursor) = {
+                let m = super::shared().metrics.lock().unwrap();
+                (m.rows.back().cloned().unwrap_or_default(), m.cursor)
+            };
+            if row != last {
+                eprintln!("cursor={cursor:?} {}", row.trim_end());
+                last = row;
+            }
+        }
+    });
 }
 
 #[cfg(test)]

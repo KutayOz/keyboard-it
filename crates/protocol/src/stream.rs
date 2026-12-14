@@ -95,8 +95,9 @@ impl StreamSettings {
         if s.bitrate_kbps != 0 {
             return s.bitrate_kbps;
         }
-        // Roughly 0.24 bits/pixel/frame. Raise quality together with frame rate.
-        (w as u64 * h as u64 * s.fps as u64 * 24 / 100_000).clamp(12_000, 120_000) as u32
+        // Leave headroom for Wi-Fi retries and keyframes. At 1080p60 a
+        // 0.12 bit/pixel target averages ~31 KiB per frame instead of ~62 KiB.
+        (w as u64 * h as u64 * s.fps as u64 * 12 / 100_000).clamp(6_000, 120_000) as u32
     }
     pub fn interval(self) -> Duration {
         Duration::from_secs_f64(1.0 / self.normalized().fps as f64)
@@ -148,6 +149,8 @@ mod tests {
         }
         .valid());
         assert_eq!(s.bitrate(1920, 1080), 20_000);
+        assert_eq!(StreamSettings::default().bitrate(1920, 1080), 14_929);
+        assert_eq!(StreamSettings::PROFILES[3].1.bitrate(2560, 1440), 40_000);
         assert!(
             StreamSettings {
                 fps: 120,

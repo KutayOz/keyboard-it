@@ -1,7 +1,7 @@
 //! TOC: Capture (DXGI duplication of the primary output) · poll (visual change
 //! detection) · gpu_frame/pixels (retained picture for encoding and keepalives) ·
 //! reopen (recover after access loss on the same device) · cursor compositing.
-use protocol::desktop::Display;
+use protocol::desktop::{Cursor, Display};
 use windows::{
     core::{Interface, Result},
     Win32::{
@@ -30,6 +30,10 @@ pub struct Capture {
     pointer_x: i32,
     pointer_y: i32,
     pointer_visible: bool,
+    /// Embedded also covers drivers that paint the cursor in the desktop
+    /// texture. Only a separate DXGI pointer can be removed from the stream.
+    pub cursor: Cursor,
+    shape_changed: bool,
     pub display: Display,
 }
 impl Capture {
@@ -110,6 +114,8 @@ impl Capture {
                 pointer_x: 0,
                 pointer_y: 0,
                 pointer_visible: false,
+                cursor: Cursor::Embedded,
+                shape_changed: false,
                 display: Display {
                     width,
                     height,
@@ -130,6 +136,18 @@ impl Capture {
             self.duplication = None;
         }
         result
+    }
+    /// A mode switch must repaint even on a static desktop, so the remote
+    /// cursor disappears from the last picture (or returns on ReleaseAll).
+    pub fn update_cursor(&mut self, local: bool) -> bool {
+        let before = self.cursor;
+        if !local || !self.pointer_visible {
+            self.cursor = Cursor::Embedded;
+        } else if self.shape_changed || before == Cursor::Embedded {
+            self.cursor = system_cursor();
+        }
+        self.shape_changed = false;
+        before != self.cursor
     }
     fn acquire(&mut self) -> Result<bool> {
         let Some(duplication) = self.duplication.clone() else {
@@ -165,11 +183,14 @@ impl Capture {
                         &mut self.shape,
                     )?;
                     self.pointer.truncate(size as usize);
+                    self.shape_changed = true;
                     changed = true;
                 }
                 // Mouse-only updates do not require another desktop texture copy.
                 if info.LastPresentTime == 0 && self.surface.is_some() {
-                    return Ok(changed);
+                    // Moving the native Mac pointer needs no new H.264 frame.
+                    // update_cursor handles any change of visibility or shape.
+                    return Ok(changed && self.cursor == Cursor::Embedded);
                 }
                 let texture: ID3D11Texture2D = resource
                     .as_ref()
@@ -251,7 +272,7 @@ impl Capture {
             shape: &self.shape,
             pointer_x: self.pointer_x,
             pointer_y: self.pointer_y,
-            pointer_visible: self.pointer_visible,
+            pointer_visible: self.pointer_visible && self.cursor == Cursor::Embedded,
         })
     }
     /// Compatibility fallback: oriented BGRA with the cursor composited. Reads the
@@ -324,7 +345,7 @@ impl Capture {
         }
     }
     fn composite_cursor(&self, pixels: &mut [u8]) {
-        if !self.pointer_visible || self.pointer.is_empty() {
+        if self.cursor != Cursor::Embedded || !self.pointer_visible || self.pointer.is_empty() {
             return;
         }
         let sw = self.shape.Width as usize;
@@ -380,5 +401,65 @@ impl Capture {
                 }
             }
         }
+    }
+}
+
+/// Map shared Windows system handles only. Custom drawing tools, busy
+/// indicators and other shapes keep their original pixels in the video.
+fn system_cursor() -> Cursor {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetCursorInfo, LoadCursorW, CURSORINFO, CURSOR_SHOWING, IDC_ARROW, IDC_CROSS, IDC_HAND,
+        IDC_IBEAM, IDC_SIZENS, IDC_SIZEWE,
+    };
+    let mut info = CURSORINFO {
+        cbSize: std::mem::size_of::<CURSORINFO>() as u32,
+        ..Default::default()
+    };
+    unsafe {
+        if GetCursorInfo(&mut info).is_err() || info.flags != CURSOR_SHOWING {
+            return Cursor::Embedded;
+        }
+        for (id, cursor) in [
+            (IDC_ARROW, Cursor::Arrow),
+            (IDC_IBEAM, Cursor::Text),
+            (IDC_HAND, Cursor::Hand),
+            (IDC_CROSS, Cursor::Crosshair),
+            (IDC_SIZEWE, Cursor::Horizontal),
+            (IDC_SIZENS, Cursor::Vertical),
+        ] {
+            if LoadCursorW(None, id).is_ok_and(|handle| handle == info.hCursor) {
+                return cursor;
+            }
+        }
+    }
+    Cursor::Embedded
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "needs an interactive Windows desktop"]
+    fn desktop_pointer_switches_without_modifying_the_physical_cursor() {
+        let _desktop = super::super::probe::exclusive();
+        let mut capture = Capture::new().unwrap();
+        for _ in 0..60 {
+            capture.poll().unwrap();
+            if capture.surface.is_some() && capture.pointer_visible {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(16));
+        }
+        let separate = capture.pointer_visible;
+        let system = system_cursor();
+        eprintln!("DXGI separate cursor: {separate}, Windows cursor: {system:?}");
+        assert!(!capture.update_cursor(false));
+        assert_eq!(capture.gpu_frame().unwrap().pointer_visible, separate);
+        let switched = capture.update_cursor(true);
+        assert_eq!(switched, separate && system != Cursor::Embedded);
+        assert_eq!(capture.gpu_frame().unwrap().pointer_visible, separate && !switched);
+        assert_eq!(capture.update_cursor(false), switched);
+        assert_eq!(capture.gpu_frame().unwrap().pointer_visible, separate);
     }
 }

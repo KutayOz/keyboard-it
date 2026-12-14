@@ -127,7 +127,11 @@ fn config_ready(cfg: &protocol::config::Config) -> bool {
     protocol::secure::psk_from_config_or_env(cfg).is_ok() && !cfg.peer_addrs().is_empty()
 }
 
-pub fn run(cfg: protocol::config::Config, open_devices: bool) -> io::Result<()> {
+pub fn run(
+    cfg: protocol::config::Config,
+    open_devices: bool,
+    open_viewer: bool,
+) -> io::Result<()> {
     // Menu bar + event tap FIRST (main thread), connection in the BACKGROUND: the app
     // must not die silently when Windows is off or the config is empty.
     let mtm = MainThreadMarker::new()
@@ -405,6 +409,28 @@ pub fn run(cfg: protocol::config::Config, open_devices: bool) -> io::Result<()> 
             CGEventType::ScrollWheel,
         ],
         move |_proxy, event_type, event: &CGEvent| -> CallbackResult {
+            // If the system disabled the tap (timeout/user input), re-enable at once:
+            // otherwise the double-Fn toggle dies silently and the app is unusable.
+            if matches!(
+                event_type,
+                CGEventType::TapDisabledByTimeout | CGEventType::TapDisabledByUserInput
+            ) {
+                let port = tap_port_cb.load(Ordering::Relaxed);
+                if port != 0 {
+                    unsafe { CGEventTapEnable(port as *mut std::ffi::c_void, true) };
+                    eprintln!(
+                        "warning: event tap had been disabled ({event_type:?}) — re-enabled."
+                    );
+                } else {
+                    eprintln!("warning: event tap disabled ({event_type:?}).");
+                }
+                // A release may have been missed while the tap was disabled.
+                if crate::desktop::shared().visible.load(Ordering::SeqCst) {
+                    crate::desktop::send(protocol::desktop::Message::ReleaseAll);
+                }
+                return CallbackResult::Keep;
+            }
+
             if event.get_integer_value_field(EventField::EVENT_SOURCE_USER_DATA) == protocol::INJECTED_EVENT_TAG {
                 return CallbackResult::Keep;
             }
@@ -421,24 +447,6 @@ pub fn run(cfg: protocol::config::Config, open_devices: bool) -> io::Result<()> 
                     flag_cb.store(false, Ordering::SeqCst);
                 }
             }
-            // If the system disabled the tap (timeout/user input), re-enable at once:
-            // otherwise the double-Fn toggle dies silently and the app is unusable.
-            if matches!(
-                event_type,
-                CGEventType::TapDisabledByTimeout | CGEventType::TapDisabledByUserInput
-            ) {
-                let port = tap_port_cb.load(Ordering::Relaxed);
-                if port != 0 {
-                    unsafe { CGEventTapEnable(port as *mut std::ffi::c_void, true) };
-                    eprintln!(
-                        "warning: event tap had been disabled ({event_type:?}) — re-enabled."
-                    );
-                } else {
-                    eprintln!("warning: event tap disabled ({event_type:?}).");
-                }
-                return CallbackResult::Keep;
-            }
-
             if let Some(result) = crate::desktop::handle_event(event_type, event) {
                 let mut st = state.borrow_mut();
                 if st.active {
@@ -714,6 +722,10 @@ pub fn run(cfg: protocol::config::Config, open_devices: bool) -> io::Result<()> 
     let app = NSApplication::sharedApplication(mtm);
     if open_devices {
         crate::settings::open(mtm);
+    } else if open_viewer && permissions_ok && _tap.is_some() && cfg.desktop_mode
+        && !cfg.android_selected() && config_ready(&cfg) && cfg.permissions().screen
+    {
+        crate::desktop::open(mtm);
     }
     app.run();
 

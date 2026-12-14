@@ -101,6 +101,15 @@ pub(crate) fn write_frame<W: Write>(w: &mut W, data: &[u8]) -> io::Result<()> {
     w.flush()
 }
 
+/// Hot paths encrypt directly after the reserved header. Keep the exact v1/v2
+/// framing without sending a standalone four-byte TCP segment for every move.
+pub(crate) fn write_packet<W: Write>(w: &mut W, packet: &mut [u8]) -> io::Result<()> {
+    let len = (packet.len() - 4) as u32;
+    packet[..4].copy_from_slice(&len.to_be_bytes());
+    w.write_all(packet)?;
+    w.flush()
+}
+
 pub(crate) fn read_frame<R: Read>(r: &mut R, buf: &mut [u8]) -> io::Result<usize> {
     let mut len = [0u8; 4];
     r.read_exact(&mut len)?;
@@ -240,11 +249,11 @@ pub fn send_event<S: Write>(
     ev: &InputEvent,
 ) -> io::Result<()> {
     let (plain, plen) = ev.encode(); // ([u8; INPUT_MAX_LEN], usize)
-    let mut ct = [0u8; INPUT_MAX_LEN + 16]; // plaintext + 16-byte Poly1305 tag
+    let mut packet = [0u8; 4 + INPUT_MAX_LEN + 16];
     let n = t
-        .write_message(&plain[..plen], &mut ct)
+        .write_message(&plain[..plen], &mut packet[4..])
         .map_err(noise_err)?;
-    write_frame(s, &ct[..n])
+    write_packet(s, &mut packet[..4 + n])
 }
 
 /// Encrypted receive. Nonce = the Noise transport counter: snow rejects out-of-order

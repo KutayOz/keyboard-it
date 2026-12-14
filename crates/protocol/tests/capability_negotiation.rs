@@ -33,7 +33,8 @@ fn authenticated_endpoints_negotiate_view_only_without_clipboard() {
                 screen: true,
                 input: false,
                 clipboard: false,
-                text_input: false
+                text_input: false,
+                local_cursor: false,
             }
         );
         channel.writer.send(&Message::Heartbeat).unwrap();
@@ -68,6 +69,7 @@ fn new_controller_connects_to_old_host_without_sending_extra_records() {
     )
     .unwrap();
     assert_eq!(channel.peer_capabilities, None);
+    assert!(!channel.negotiated.local_cursor);
     channel.writer.send(&Message::Ping(99)).unwrap();
     assert_eq!(channel.reader.recv().unwrap(), Message::Pong(99));
     server.join().unwrap();
@@ -106,14 +108,68 @@ fn unsupported_codec_disables_the_desktop_and_unknown_capability_bits_are_ignore
             screen: false,
             input: false,
             clipboard: false,
-            text_input: false
+            text_input: false,
+            local_cursor: false,
         }
     );
     let mut encoded = controller.encode();
-    encoded[2] = 0xff;
+    encoded[2] = 0xfe;
     assert_eq!(Capabilities::decode(&encoded).unwrap(), controller);
     assert!(Capabilities::decode(&[2, 0, 0, 0]).is_err());
     assert!(Message::decode(&[14, 1]).is_err());
+}
+
+#[test]
+fn local_cursor_requires_two_updated_endpoints_and_input() {
+    use protocol::desktop::Cursor;
+    let mut mac = Capabilities::controller(Platform::Macos);
+    let mut pc = Capabilities::host(Platform::Windows);
+    pc.local_cursor = true;
+    assert!(!SessionCapabilities::negotiate(&mac, &pc).local_cursor);
+    let before = mac.encode();
+    mac.local_cursor = true;
+    assert_eq!(mac.encode(), [1, 1, 0x01, before[3]]);
+    assert_eq!(protocol::desktop::VERSION, 2);
+    pc.local_cursor = false;
+    assert!(!SessionCapabilities::negotiate(&mac, &pc).local_cursor);
+    pc.local_cursor = true;
+    mac.send_input = false;
+    assert!(!SessionCapabilities::negotiate(&mac, &pc).local_cursor);
+    mac.send_input = true;
+    let (client, server) = pair();
+    let host = thread::spawn(move || {
+        let (mut channel, _, _) = Channel::accept(server, &[[1; 32]], "pc", &pc).unwrap();
+        assert!(channel.negotiated.local_cursor);
+        channel.writer.send(&Message::Cursor(Cursor::Text)).unwrap();
+    });
+    let (mut channel, _) =
+        Channel::connect_with_capabilities(client, &[1; 32], "mac", &mac).unwrap();
+    assert!(channel.negotiated.local_cursor);
+    assert_eq!(
+        channel.reader.recv().unwrap(),
+        Message::Cursor(Cursor::Text)
+    );
+    host.join().unwrap();
+    for (kind, cursor) in [
+        Cursor::Embedded,
+        Cursor::Arrow,
+        Cursor::Text,
+        Cursor::Hand,
+        Cursor::Crosshair,
+        Cursor::Horizontal,
+        Cursor::Vertical,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let wire = [16, kind as u8];
+        let msg = Message::decode(&wire).unwrap();
+        assert_eq!(msg, Message::Cursor(cursor));
+        assert_eq!(msg.encode().unwrap(), wire);
+    }
+    for invalid in [&[16][..], &[16, 7], &[16, 0, 0]] {
+        assert!(Message::decode(invalid).is_err());
+    }
 }
 
 #[test]

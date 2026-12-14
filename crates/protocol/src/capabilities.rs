@@ -15,6 +15,8 @@ pub struct Capabilities {
     pub text_input: bool,
     pub decode_h264: bool,
     pub encode_h264: bool,
+    /// Both endpoints can switch between video and a local pointer.
+    pub local_cursor: bool,
 }
 
 impl Capabilities {
@@ -60,6 +62,7 @@ impl Capabilities {
             self.decode_h264,
             self.encode_h264,
             self.text_input,
+            self.local_cursor,
         ]
         .iter()
         .enumerate()
@@ -96,6 +99,7 @@ impl Capabilities {
             decode_h264: enabled(5),
             encode_h264: enabled(6),
             text_input: enabled(7),
+            local_cursor: enabled(8),
         })
     }
 }
@@ -106,6 +110,7 @@ pub struct SessionCapabilities {
     pub input: bool,
     pub clipboard: bool,
     pub text_input: bool,
+    pub local_cursor: bool,
 }
 impl SessionCapabilities {
     /// Desktop v2 without the optional exchange retains its original behavior.
@@ -114,6 +119,7 @@ impl SessionCapabilities {
         input: true,
         clipboard: true,
         text_input: false,
+        local_cursor: false,
     };
     pub fn negotiate(controller: &Capabilities, host: &Capabilities) -> Self {
         let screen = controller.view_screen
@@ -128,6 +134,7 @@ impl SessionCapabilities {
             input,
             clipboard: screen && controller.clipboard && host.clipboard,
             text_input: input && controller.text_input && host.text_input,
+            local_cursor: screen && input && controller.local_cursor && host.local_cursor,
         }
     }
 }

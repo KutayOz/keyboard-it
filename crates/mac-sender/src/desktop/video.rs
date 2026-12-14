@@ -1,5 +1,5 @@
 //! Small CoreMedia/VideoToolbox bridge. The decoder stays on the network worker;
-//! immutable retained CVPixelBuffers cross to AppKit through a latest-frame slot.
+//! ready, immutable CMSampleBuffers cross to AppKit through a latest-frame slot.
 use std::{ffi::c_void, ptr, time::Instant};
 type Ref = *mut c_void;
 #[repr(C)]
@@ -115,8 +115,6 @@ unsafe extern "C" {
 unsafe extern "C" {}
 
 pub struct Frame(Ref, pub Instant);
-// A retained immutable CVPixelBuffer is safe to hand to the main-thread display.
-unsafe impl Send for Frame {}
 impl Drop for Frame {
     fn drop(&mut self) {
         unsafe {
@@ -159,7 +157,7 @@ impl Frame {
                     kCFBooleanTrue,
                 );
             }
-            Ok(Sample(sample.cast()))
+            Ok(Sample(sample.cast(), self.1))
         }
     }
 }
@@ -174,7 +172,10 @@ unsafe impl objc2::encode::RefEncode for OpaqueSampleBuffer {
         &objc2::encode::Encoding::Struct("opaqueCMSampleBuffer", &[]),
     );
 }
-pub struct Sample(pub *mut OpaqueSampleBuffer);
+pub struct Sample(pub *mut OpaqueSampleBuffer, pub Instant);
+// The worker finishes setting attachments before transferring sole ownership.
+// The sample retains its image buffer until the display layer is done with it.
+unsafe impl Send for Sample {}
 impl Drop for Sample {
     fn drop(&mut self) {
         unsafe {
@@ -365,7 +366,7 @@ impl Drop for Decoder {
 pub const MAX_DECODE_FAILURES: u32 = 8;
 
 pub enum Decoded {
-    Frame(Frame),
+    Frame(Sample),
     /// Nothing to show yet, e.g. P-frames while waiting for the next keyframe.
     Pending,
     /// The decoder was reset after this error; ask the host for a keyframe.
@@ -385,7 +386,11 @@ impl RecoveringDecoder {
         self.decoder = Decoder::default();
     }
     pub fn decode(&mut self, data: &[u8]) -> Result<Decoded, String> {
-        match self.decoder.decode(data) {
+        match self
+            .decoder
+            .decode(data)
+            .and_then(|frame| frame.map(|image| image.sample()).transpose())
+        {
             Ok(Some(frame)) => {
                 self.failures = 0;
                 Ok(Decoded::Frame(frame))
