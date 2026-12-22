@@ -56,7 +56,13 @@ Unsupported encoder FPS fall back to 60/30 before reducing resolution. The conne
 status reports effective dimensions, effective encoder FPS, target bitrate and processing path.
 
 In 0.8.0, automatic 1080p60 targets about 15 Mbps. Windows limits its TCP send
-buffer to 64 KiB. The fixed 20 and 40 Mbps profiles retain their configured rates.
+buffer to 64 KiB. Every rate, including the fixed 20 and 40 Mbps profiles, is a ceiling:
+when pictures leave more slowly than their size explains, the host lowers the encoder
+bitrate (down to a sixth, at least 2 Mbps) so a slow link costs sharpness before frame rate.
+It climbs back about 10% per second, but stays under a rate that just failed for 10–40
+seconds, because another device's download congests Wi-Fi in bursts. A link with almost no
+capacity left still drops frames.
+
 When you open a focused viewer with input enabled and the pointer inside the video,
 the Mac aligns it once on the first fresh picture. Otherwise it waits for a move.
 After Windows acknowledges a standard shape, the Mac draws the pointer locally.
@@ -110,6 +116,11 @@ Each line prefixes the CSV fields with the applied AppKit cursor mode.
   discarded async transform (never shut down) kept its threads and ~90 MB for the life of the
   receiver. Encoders are now released with `IMFShutdown`/`ShutdownObject`. Media Foundation
   stays started for the process, so a reconnect does not repeat the cold encoder enumeration.
+- The bitrate change needs no encoder restart and no keyframe. Quick Sync accepts a live
+  change in every rate mode but silently keeps its first rate in CBR, so Intel encoders run
+  in unconstrained VBR; the software encoder follows changes in CBR. Other vendors stay on
+  CBR and their live changes are unverified. `pairing.log` records a reduction at most
+  once every ten minutes.
 - Encoding follows screen changes: a change (picture or embedded pointer) is encoded, followed by a
   quarter second of refinement frames; an unchanged screen is refreshed every 500 ms, well
   inside the Mac's three-second frozen-picture watchdog. Keyframes are requested on start,
@@ -204,7 +215,7 @@ interleaving, Display as a frame barrier, bounded overflow, idle heartbeat, writ
 encode cadence, keyframe gate retries, capture-reopen backoff and fallback policy run on every
 platform.
 
-Five Windows tests require an interactive desktop and are skipped in CI. The hardware
+Seven Windows tests require an interactive desktop and are skipped in CI. The hardware
 encoder test requires a compatible GPU. The cursor negotiation test requires a standard
 pointer that DXGI reports separately from the image. Run them on Windows with
 

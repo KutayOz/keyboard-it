@@ -31,6 +31,8 @@ pub struct Encoder {
     clock: Instant,
     pub fps: u32,
     pub bitrate_kbps: u32,
+    /// The rate last accepted; bitrate_kbps stays the configured ceiling.
+    pub live_kbps: u32,
     gpu: Option<Gpu>,
     pub width: u32,
     pub height: u32,
@@ -192,7 +194,18 @@ impl Encoder {
                             &CODECAPI_AVEncMPVGOPSize,
                             &integer(settings.fps.saturating_mul(30)),
                         );
-                        let _ = codec.SetValue(&CODECAPI_AVEncCommonRateControlMode, &integer(0)); // CBR
+                        // Quick Sync reports success for a live bitrate change in every
+                        // mode but keeps its first rate in CBR; only unconstrained VBR
+                        // follows it without a keyframe. Other encoders stay on CBR.
+                        let mode = if vendor(&activate) == INTEL {
+                            eAVEncCommonRateControlMode_UnconstrainedVBR
+                        } else {
+                            eAVEncCommonRateControlMode_CBR
+                        };
+                        let _ = codec.SetValue(
+                            &CODECAPI_AVEncCommonRateControlMode,
+                            &integer(mode.0 as u32),
+                        );
                         let _ = codec.SetValue(
                             &CODECAPI_AVEncCommonMeanBitRate,
                             &integer(settings.bitrate(w, h) * 1000),
@@ -240,6 +253,7 @@ impl Encoder {
                         clock: Instant::now(),
                         fps: settings.fps,
                         bitrate_kbps: settings.bitrate(w, h),
+                        live_kbps: settings.bitrate(w, h),
                         gpu,
                         width: w,
                         height: h,
@@ -265,6 +279,19 @@ impl Encoder {
                 let _ = c.SetValue(&CODECAPI_AVEncVideoForceKeyFrame, &integer(1));
             }
         }
+    }
+    /// Applies to the next pictures without a restart or a keyframe. False when
+    /// the encoder only accepts a rate before streaming starts.
+    pub fn set_bitrate(&mut self, kbps: u32) -> bool {
+        let accepted = self.transform.cast::<ICodecAPI>().is_ok_and(|codec| unsafe {
+            codec
+                .SetValue(&CODECAPI_AVEncCommonMeanBitRate, &integer(kbps * 1000))
+                .is_ok()
+        });
+        if accepted {
+            self.live_kbps = kbps;
+        }
+        accepted
     }
     pub fn encode(&mut self, bgra: &[u8], sw: u32, sh: u32) -> Result<Vec<Vec<u8>>> {
         unsafe {
@@ -501,10 +528,17 @@ impl Drop for Encoder {
     }
 }
 unsafe fn friendly_name(activate: &IMFActivate) -> String {
+    text_attribute(activate, &MFT_FRIENDLY_NAME_Attribute)
+}
+const INTEL: &str = "VEN_8086";
+unsafe fn vendor(activate: &IMFActivate) -> String {
+    text_attribute(activate, &MFT_ENUM_HARDWARE_VENDOR_ID_Attribute)
+}
+unsafe fn text_attribute(activate: &IMFActivate, key: &windows::core::GUID) -> String {
     let mut name = windows::core::PWSTR::null();
     let mut len = 0;
     if activate
-        .GetAllocatedString(&MFT_FRIENDLY_NAME_Attribute, &mut name, &mut len)
+        .GetAllocatedString(key, &mut name, &mut len)
         .is_err()
         || name.is_null()
     {
@@ -691,6 +725,56 @@ mod tests {
                 "{sw}x{sh} -> {w}x{h}"
             );
         }
+    }
+    /// Megabits per second and keyframes over `frames` pictures of changing grain.
+    fn grain_rate(encoder: &mut Encoder, seed: &mut u32, frames: usize) -> (f64, usize) {
+        let (w, h) = (encoder.width, encoder.height);
+        let (mut bytes, mut keys, mut count) = (0, 0, 0);
+        while count < frames {
+            // Faint grain over a gradient: costly at a high rate, nearly free once
+            // the quantizer rises. Full-range noise cannot shrink to a low rate.
+            let pixels: Vec<u8> = (0..w * h)
+                .flat_map(|i| {
+                    *seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                    let v = (64 + (i % w) * 96 / w) as u8 + (*seed >> 28) as u8;
+                    [v, v, v, 255]
+                })
+                .collect();
+            for frame in encoder.encode(&pixels, w, h).unwrap() {
+                bytes += frame.len();
+                keys += protocol::desktop::h264_keyframe(&frame) as usize;
+                count += 1;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1000 / encoder.fps as u64));
+        }
+        (bytes as f64 * 8.0 * encoder.fps as f64 / count as f64 / 1e6, keys)
+    }
+    fn bitrate_follows_changes(hardware: bool) {
+        let _runtime = Encoder::initialize().unwrap();
+        let settings = StreamSettings { bitrate_kbps: 12_000, ..Default::default() };
+        let mut encoder = Encoder::try_new(640, 360, settings, hardware, None).unwrap();
+        let mut seed = 7;
+        grain_rate(&mut encoder, &mut seed, 30);
+        let (high, _) = grain_rate(&mut encoder, &mut seed, 60);
+        assert!(encoder.set_bitrate(3_000), "{} rejects a live change", encoder.name);
+        grain_rate(&mut encoder, &mut seed, 15);
+        let (low, low_keys) = grain_rate(&mut encoder, &mut seed, 60);
+        assert!(encoder.set_bitrate(12_000));
+        grain_rate(&mut encoder, &mut seed, 15);
+        let (back, back_keys) = grain_rate(&mut encoder, &mut seed, 60);
+        eprintln!("{}: {high:.1} -> {low:.1} -> {back:.1} Mbps", encoder.name);
+        assert!(low < high * 0.45 && back > low * 2.0);
+        assert_eq!(low_keys + back_keys, 0, "a rate change must not cost a keyframe");
+    }
+    #[test]
+    #[ignore = "needs a hardware H.264 encoder"]
+    fn hardware_encoder_changes_bitrate_mid_stream() {
+        let _desktop = super::super::probe::exclusive();
+        bitrate_follows_changes(true);
+    }
+    #[test]
+    fn software_encoder_changes_bitrate_mid_stream() {
+        bitrate_follows_changes(false);
     }
     #[test]
     fn native_software_encoder_emits_decodable_h264_access_units() {

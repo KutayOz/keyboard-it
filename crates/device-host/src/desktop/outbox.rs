@@ -1,6 +1,7 @@
 //! TOC: Outbox (the only writer of one desktop session) · control lane that preempts
 //! video, with only reassembly-neutral records interleaved between chunks · Display
 //! as a frame barrier · bounded frame queue · idle heartbeat · wire timing · tests.
+use super::bitrate::Leaving;
 use protocol::desktop::{self, Message, Writer};
 use std::{
     collections::VecDeque,
@@ -12,7 +13,7 @@ use std::{
 };
 
 const CONTROL_LIMIT: usize = 256;
-// idle() only observes writes handed to TCP. A growing kernel queue can
+// busy() only observes writes handed to TCP. A growing kernel queue can
 // therefore hide a stalled link for many frames. Allow about two average
 // 1080p60 frames before the writer applies backpressure to capture.
 const SEND_BUFFER: usize = 64 * 1024;
@@ -26,9 +27,31 @@ struct State {
     control: VecDeque<Message>,
     frames: VecDeque<Vec<Message>>,
     sending: bool,
+    /// Start and size of the oldest frame that has not left yet.
+    leaving: Option<(Instant, usize)>,
     closed: Option<String>,
     wire_frames: u64,
     wire_us: u64,
+}
+impl State {
+    /// Call after every change to `frames` or `sending`.
+    fn track(&mut self, restart: bool) {
+        let next = self.frames.front().map(|chunks| (Instant::now(), video_bytes(chunks)));
+        if restart || self.leaving.is_none() {
+            self.leaving = next;
+        } else if !self.sending && next.is_none() {
+            self.leaving = None;
+        }
+    }
+}
+fn video_bytes(chunks: &[Message]) -> usize {
+    chunks
+        .iter()
+        .map(|chunk| match chunk {
+            Message::Video { data, .. } => data.len(),
+            _ => 0,
+        })
+        .sum()
 }
 struct Shared {
     state: Mutex<State>,
@@ -69,6 +92,7 @@ impl Outbox {
             state.control.clear();
             state.frames.clear();
             state.sending = false;
+            state.leaving = None;
         });
         Ok(Self {
             shared,
@@ -92,6 +116,7 @@ impl Outbox {
         }
         if barrier {
             state.frames.clear();
+            state.track(false);
         }
         if state.control.len() >= CONTROL_LIMIT {
             drop(state);
@@ -104,10 +129,10 @@ impl Outbox {
         self.shared.wake.notify_all();
         Ok(())
     }
-    /// True when no frame is queued or being written.
-    pub fn idle(&self) -> bool {
-        let state = self.shared.lock();
-        state.frames.is_empty() && !state.sending
+    /// None when no frame is queued or being written.
+    pub fn busy(&self) -> Option<Leaving> {
+        let leaving = self.shared.lock().leaving;
+        leaving.map(|(since, bytes)| Leaving { waited: since.elapsed(), bytes })
     }
     /// False means the queue was full: every frame not yet on the wire was
     /// discarded and the stream must restart from a keyframe.
@@ -118,9 +143,11 @@ impl Outbox {
         }
         if state.frames.len() >= FRAME_LIMIT {
             state.frames.clear();
+            state.track(false);
             return Ok(false);
         }
         state.frames.push_back(chunks);
+        state.track(false);
         drop(state);
         self.shared.wake.notify_all();
         Ok(true)
@@ -184,6 +211,7 @@ fn pump(shared: &Shared, mut writer: Writer, heartbeat: Duration) -> String {
                 });
                 let mut state = shared.lock();
                 state.sending = false;
+                state.track(true);
                 state.wire_frames += 1;
                 state.wire_us += started.elapsed().as_micros() as u64;
                 drop(state);
@@ -355,12 +383,17 @@ mod tests {
         let big = vec![1; desktop::MAX_VIDEO];
         outbox.frame(video_chunks(1, true, &big).unwrap()).unwrap();
         let deadline = Instant::now() + Duration::from_secs(2);
-        while outbox.idle() {
+        while outbox.busy().is_none() {
             assert!(Instant::now() < deadline, "writer never became busy");
             thread::sleep(Duration::from_millis(5));
         }
         thread::sleep(Duration::from_millis(100));
-        assert!(!outbox.idle(), "a blocked write must keep the outbox busy");
+        assert!(
+            outbox
+                .busy()
+                .is_some_and(|f| f.waited >= Duration::from_millis(100) && f.bytes == big.len()),
+            "a blocked write must keep the outbox busy"
+        );
         let small = video_chunks(2, false, &[0, 0, 1, 0x41]).unwrap();
         for _ in 0..FRAME_LIMIT {
             assert!(outbox.frame(small.clone()).unwrap());
@@ -386,7 +419,7 @@ mod tests {
         }
         outbox.send(Message::Pong(1)).unwrap();
         assert_eq!(reader.recv().unwrap(), Message::Pong(1));
-        assert!(outbox.idle());
+        assert!(outbox.busy().is_none());
         assert_eq!(outbox.take_wire_stats().0, 1);
     }
 

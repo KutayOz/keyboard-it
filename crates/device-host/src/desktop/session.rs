@@ -301,7 +301,7 @@ fn stream(
                 announced = true;
             }
             let was_healthy = p.healthy();
-            match p.tick(outbox.idle(), local_cursor, now) {
+            match p.tick(outbox.busy(), local_cursor, now) {
                 Ok(_) if p.stalled(now) => failed = Some(Failure::Stalled),
                 Ok(frames) => {
                     if cursor != p.cursor() {

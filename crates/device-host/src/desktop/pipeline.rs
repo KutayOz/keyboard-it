@@ -1,7 +1,9 @@
 //! TOC: Pipeline (one capture + encoder pair, reused across ticks, viewer hides and
-//! capture loss) · tick (change-driven encode, keepalive, keyframe gating) · capture
+//! capture loss) · tick (change-driven encode, keepalive, keyframe gating, bitrate
+//! that follows the link) · capture
 //! recovery on the same device · stall detection · status and trace lines.
 use super::{
+    bitrate::{Bitrate, Leaving, Tick},
     capture::Capture,
     encode::Encoder,
     schedule::{Cadence, KeyGate, Path, Policy, Reopen},
@@ -13,6 +15,8 @@ const STALL: Duration = Duration::from_secs(2);
 /// A pipeline that emits one frame and then fails must not reset the fallback
 /// strikes, or a broken path would be rebuilt forever without backoff.
 const PROVEN: Duration = Duration::from_secs(5);
+/// The trace file is small and shared with pairing; a flapping link must not fill it.
+const CONGESTION_LOG: Duration = Duration::from_secs(600);
 
 pub enum Failure {
     Capture(windows::core::Error),
@@ -45,6 +49,8 @@ pub struct Pipeline {
     pub display: Display,
     cadence: Cadence,
     gate: KeyGate,
+    bitrate: Bitrate,
+    congestion_logged: Option<Instant>,
     reopen: Reopen,
     pending: Option<Instant>,
     produced: bool,
@@ -68,6 +74,8 @@ impl Pipeline {
         let now = Instant::now();
         Ok(Self {
             cadence: Cadence::new(encoder.fps),
+            bitrate: Bitrate::new(encoder.bitrate_kbps, now),
+            congestion_logged: None,
             capture,
             encoder,
             settings,
@@ -144,15 +152,17 @@ impl Pipeline {
     pub fn cursor(&self) -> protocol::desktop::Cursor {
         self.capture.cursor
     }
-    /// can_send=false while a frame is still on the wire: nothing new is encoded,
-    /// so a slow link lowers the frame rate instead of growing the latency.
+    /// While `busy` holds a frame still on the wire nothing new is encoded, so
+    /// a slow link never grows the latency. The bitrate then drops until frames
+    /// leave in time again, so a slow link costs sharpness before frame rate.
     pub fn tick(
         &mut self,
-        can_send: bool,
+        busy: Option<Leaving>,
         local_cursor: bool,
         now: Instant,
     ) -> Result<Vec<Vec<u8>>, Failure> {
         let started = Instant::now();
+        let can_send = busy.is_none();
         let changed = self.capture_step(now)?;
         if self.capture.update_cursor(local_cursor && !self.reopen.lost()) || changed {
             self.cadence.changed();
@@ -163,6 +173,7 @@ impl Pipeline {
         if due && !can_send {
             self.counters.skipped += 1;
         }
+        self.follow_link(due, busy, now);
         let mut frames = if due && can_send {
             let started = Instant::now();
             self.cadence.encoded(now);
@@ -186,6 +197,24 @@ impl Pipeline {
             self.pending = None;
         }
         Ok(frames)
+    }
+    fn follow_link(&mut self, due: bool, busy: Option<Leaving>, now: Instant) {
+        let tick = Tick::of(due, busy, self.encoder.live_kbps, self.encoder.fps);
+        let Some(kbps) = self.bitrate.observe(tick, now) else {
+            return;
+        };
+        let followed = self.encoder.set_bitrate(kbps);
+        let quiet = self
+            .congestion_logged
+            .is_some_and(|t| now.saturating_duration_since(t) < CONGESTION_LOG);
+        if !quiet {
+            self.congestion_logged = Some(now);
+            crate::diag::plog!(
+                "desktop link congested; bitrate {} -> {kbps} kbps{}",
+                self.encoder.bitrate_kbps,
+                if followed { "" } else { " (encoder refused)" }
+            );
+        }
     }
     /// Only a picture handed to the encoder can stall it; capture gaps are
     /// handled by the reopen path and must not cost the GPU path a strike.
@@ -251,7 +280,7 @@ mod tests {
         let mut pipeline = Pipeline::build(StreamSettings::default(), &Policy::default()).unwrap();
         let before_setup = Instant::now() - STALL - Duration::from_secs(1);
         pipeline
-            .tick(true, false, before_setup)
+            .tick(None, false, before_setup)
             .unwrap_or_else(|error| panic!("{error}"));
         assert!(!pipeline.stalled(Instant::now()), "first frame was just offered");
         // A real missing output still trips the watchdog while visible.
@@ -259,5 +288,39 @@ mod tests {
         assert!(pipeline.stalled(Instant::now()));
         pipeline.resync();
         assert!(!pipeline.stalled(Instant::now()), "old deadline survived reveal");
+    }
+
+    /// Every link slowdown used to cost frames because nothing told the encoder.
+    #[test]
+    #[ignore = "needs an interactive Windows desktop"]
+    fn a_blocked_link_lowers_the_running_encoder_and_recovers() {
+        let _desktop = super::super::probe::exclusive();
+        let _runtime = Encoder::initialize().unwrap();
+        let mut pipeline = Pipeline::build(StreamSettings::default(), &Policy::default()).unwrap();
+        let mut now = Instant::now();
+        let stuck = Leaving { waited: Duration::from_secs(1), bytes: 31_250 };
+        let mut run = |pipeline: &mut Pipeline, blocked: bool, seconds: u64| {
+            let mut keys = 0;
+            for _ in 0..seconds * 60 {
+                now += Duration::from_micros(16_667);
+                pipeline.cadence.changed();
+                let frames = pipeline
+                    .tick(blocked.then_some(stuck), false, now)
+                    .unwrap_or_else(|error| panic!("{error}"));
+                keys += frames.iter().filter(|f| protocol::desktop::h264_keyframe(f)).count();
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            keys
+        };
+        assert_eq!(run(&mut pipeline, false, 3), 1);
+        let full = pipeline.encoder.bitrate_kbps;
+        assert_eq!(pipeline.encoder.live_kbps, full);
+        let mut keys = run(&mut pipeline, true, 1);
+        assert!(pipeline.encoder.live_kbps < full, "the encoder kept its rate");
+        keys += run(&mut pipeline, false, 9);
+        assert!(pipeline.encoder.live_kbps < full);
+        assert_eq!(keys, 0, "a rate change must not cost a keyframe");
+        run(&mut pipeline, false, 50);
+        assert_eq!(pipeline.encoder.live_kbps, full);
     }
 }
