@@ -43,6 +43,8 @@ Standalone static site with download links and install instructions.
 3. After the release succeeds, update `index.html`: the download version, required app
    version and version-pinned release/checksum links. Button links use fixed-name latest assets;
    file sizes are omitted to avoid stale metadata. Verify both downloads and SHA256SUMS exist.
+   The Android button is pinned to v0.7.0, the last release with a signed APK. Move it to
+   the release that `publish-apk.py` last attached an APK to.
 4. Update `VERSION` in `install-macos.sh` to the same release. Verify the checksum failure
    path with mocked installer tools; never exercise installation on a real app as a test.
 5. Push the site change (GitHub Pages deploys automatically); optionally refresh the

@@ -375,4 +375,6 @@ input independent of video decoding and recovers from bad frames and short stall
 
 Windows now targets about 15 Mbps for automatic 1080p60, limits its TCP send buffer
 to 64 KiB and gives the encoder a fresh deadline after startup or a hidden session.
+When the link slows down, it lowers the video bitrate instead of skipping frames, then
+raises it again as the link recovers.
 See [Remote desktop](docs/remote-desktop.md).
