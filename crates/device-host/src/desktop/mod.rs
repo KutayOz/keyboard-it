@@ -19,6 +19,8 @@ use std::{
     thread,
     time::Duration,
 };
+#[cfg(any(windows, test))]
+mod bitrate;
 #[cfg(windows)]
 mod capture;
 #[cfg(windows)]
